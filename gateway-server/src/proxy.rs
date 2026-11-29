@@ -2,16 +2,18 @@
 
 use crate::audit::{generate_request_id, AuditRecord, RequestOutcome};
 use crate::config::{AppConfig, ThreatCategory};
-use crate::rag::RagEngine;
 use crate::error::GatewayError;
+use crate::rag::RagEngine;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
-use futures_util::stream::StreamExt;
-use gateway_core::{GatewayMetrics, InjectionScanner, PiiScanner, SharedMetrics, SlidingWindowScanner, StreamDecision};
+use gateway_core::{
+    GatewayMetrics, InjectionScanner, PiiScanner, SharedMetrics, SlidingWindowScanner,
+    StreamDecision,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -65,7 +67,6 @@ impl AppState {
     }
 }
 
-
 /// Simple convenience request payload for `/chat`.
 #[derive(Debug, Deserialize)]
 pub struct SimpleChatRequest {
@@ -92,9 +93,6 @@ pub struct HealthResponse {
 
 /// Build the Axum router with all proxy routes.
 
-
-
-
 async fn rate_limit_middleware(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -107,10 +105,8 @@ async fn rate_limit_middleware(
         let mut requests = match state.rate_limit_requests.lock() {
             Ok(requests) => requests,
             Err(_) => {
-                return GatewayError::Internal(
-                    "Rate limiter unavailable".to_string(),
-                )
-                .into_response();
+                return GatewayError::Internal("Rate limiter unavailable".to_string())
+                    .into_response();
             }
         };
 
@@ -139,9 +135,6 @@ async fn rate_limit_middleware(
     next.run(request).await
 }
 
-
-
-
 pub fn create_router(state: AppState) -> Router {
     let chat_routes: Router<AppState> = Router::new()
         .route("/v1/chat/completions", post(chat_completions_handler))
@@ -167,10 +160,7 @@ async fn health_handler() -> impl IntoResponse {
 
 /// GET /metrics — Prometheus text-format exposition of all gateway counters.
 
-async fn metrics_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+async fn metrics_handler(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(error) = state.config.security.enforce_auth(&headers) {
         state.metrics.inc_policy_block();
         return error.into_response();
@@ -179,26 +169,43 @@ async fn metrics_handler(
     let body = state.metrics.prometheus_text();
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         body,
     )
         .into_response()
 }
 
+/// Buffers an upstream response up to the configured size limit.
+/// Scans the complete response before sending any content to the client.
+/// Blocks the response if a security violation or size limit is detected.
 
-/// Wraps an upstream byte stream in a real-time sliding-window security scanner.
-///
-/// Chunks passing through are inspected across token boundaries. If a PII or secret leak
-/// or prompt injection echo is detected, the stream is aborted immediately, emitting a terminal
-/// security error frame and dropping the remaining stream.
-pub fn create_secure_sse_stream<S, E>(
+const MAX_SECURE_STREAM_BYTES: usize = 1024 * 1024; // 1 MB
+
+fn secure_stream_error(message: &'static str, error_type: &'static str, code: u16) -> Bytes {
+    let response = format!(
+        "event: error\ndata: {{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":{}}}}}\n\n",
+        message, error_type, code
+    );
+
+    Bytes::from(response)
+}
+
+fn create_secure_sse_stream_internal<S, E>(
     mut upstream_stream: S,
+    metrics: Option<SharedMetrics>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
+    use futures_util::StreamExt;
+
     let mut scanner = SlidingWindowScanner::default();
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
     let mut terminated = false;
 
     futures_util::stream::poll_fn(move |cx| {
@@ -206,91 +213,104 @@ where
             return std::task::Poll::Ready(None);
         }
 
-        match upstream_stream.poll_next_unpin(cx) {
-            std::task::Poll::Ready(Some(Ok(bytes))) => {
-                let text = String::from_utf8_lossy(&bytes);
-                match scanner.process_sse_chunk(&text) {
-                    StreamDecision::Pass => std::task::Poll::Ready(Some(Ok(bytes))),
-                    StreamDecision::Kill { reason, category } => {
-                        warn!(
-                            reason = %reason,
-                            category = ?category,
-                            "Mid-stream security policy violation: cutting off stream immediately"
-                        );
+        loop {
+            match upstream_stream.poll_next_unpin(cx) {
+                std::task::Poll::Ready(Some(Ok(bytes))) => {
+                    // Stop if the response would exceed 1 MB.
+                    if bytes.len() > MAX_SECURE_STREAM_BYTES - total_bytes {
+                        warn!("Secure stream exceeded the 1 MB buffer limit");
+
+                        if let Some(metrics) = metrics.as_ref() {
+                            metrics.inc_stream_kill();
+                        }
+
+                        buffered.clear();
                         terminated = true;
-                        let err_sse = format!(
-                            "event: error\ndata: {{\"error\":{{\"message\":\"Stream blocked by security policy: {}\",\"type\":\"security_violation\",\"code\":403}}}}\n\n",
-                            reason
-                        );
-                        std::task::Poll::Ready(Some(Ok(Bytes::from(err_sse))))
+
+                        return std::task::Poll::Ready(Some(Ok(secure_stream_error(
+                            "Response exceeded the security scan size limit",
+                            "response_too_large",
+                            413,
+                        ))));
+                    }
+
+                    total_bytes += bytes.len();
+                    buffered.extend_from_slice(&bytes);
+                }
+
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    // Never send a partially received response.
+                    buffered.clear();
+                    terminated = true;
+
+                    return std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        err.to_string(),
+                    ))));
+                }
+
+                std::task::Poll::Ready(None) => {
+                    // The complete response has arrived.
+                    let body = std::mem::take(&mut buffered);
+                    let text = String::from_utf8_lossy(&body);
+
+                    match scanner.process_sse_chunk(&text) {
+                        StreamDecision::Pass => {
+                            terminated = true;
+
+                            // Send the response only after it passes scanning.
+                            return std::task::Poll::Ready(Some(Ok(Bytes::from(body))));
+                        }
+
+                        StreamDecision::Kill { reason, category } => {
+                            warn!(
+                                reason = %reason,
+                                category = ?category,
+                                "Secure stream blocked by security policy"
+                            );
+
+                            if let Some(metrics) = metrics.as_ref() {
+                                metrics.inc_stream_kill();
+                            }
+
+                            terminated = true;
+
+                            return std::task::Poll::Ready(Some(Ok(secure_stream_error(
+                                "Stream blocked by security policy",
+                                "security_violation",
+                                403,
+                            ))));
+                        }
                     }
                 }
+
+                std::task::Poll::Pending => {
+                    return std::task::Poll::Pending;
+                }
             }
-            std::task::Poll::Ready(Some(Err(err))) => {
-                terminated = true;
-                std::task::Poll::Ready(Some(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    err.to_string(),
-                ))))
-            }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-            std::task::Poll::Pending => std::task::Poll::Pending,
         }
     })
 }
 
-/// Metrics-aware variant of [`create_secure_sse_stream`].
-///
-/// Identical security semantics, but increments `stream_kills_total` on the shared
-/// [`GatewayMetrics`] counter whenever a mid-stream violation terminates the stream.
+pub fn create_secure_sse_stream<S, E>(
+    upstream_stream: S,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    create_secure_sse_stream_internal(upstream_stream, None)
+}
+
 fn create_secure_sse_stream_tracked<S, E>(
-    mut upstream_stream: S,
+    upstream_stream: S,
     metrics: SharedMetrics,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    let mut scanner = SlidingWindowScanner::default();
-    let mut terminated = false;
-
-    futures_util::stream::poll_fn(move |cx| {
-        if terminated {
-            return std::task::Poll::Ready(None);
-        }
-
-        match upstream_stream.poll_next_unpin(cx) {
-            std::task::Poll::Ready(Some(Ok(bytes))) => {
-                let text = String::from_utf8_lossy(&bytes);
-                match scanner.process_sse_chunk(&text) {
-                    StreamDecision::Pass => std::task::Poll::Ready(Some(Ok(bytes))),
-                    StreamDecision::Kill { reason, category } => {
-                        warn!(
-                            reason = %reason,
-                            category = ?category,
-                            "Mid-stream security policy violation: cutting off stream (metrics tracked)"
-                        );
-                        metrics.inc_stream_kill();
-                        terminated = true;
-                        let err_sse = format!(
-                            "event: error\ndata: {{\"error\":{{\"message\":\"Stream blocked by security policy: {}\",\"type\":\"security_violation\",\"code\":403}}}}\n\n",
-                            reason
-                        );
-                        std::task::Poll::Ready(Some(Ok(Bytes::from(err_sse))))
-                    }
-                }
-            }
-            std::task::Poll::Ready(Some(Err(err))) => {
-                terminated = true;
-                std::task::Poll::Ready(Some(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    err.to_string(),
-                ))))
-            }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    })
+    create_secure_sse_stream_internal(upstream_stream, Some(metrics))
 }
 
 /// POST /v1/chat/completions - Standard OpenAI-compatible proxy endpoint
@@ -318,7 +338,10 @@ async fn chat_completions_handler(
     }
 
     // 2. Governance check (NetworkAccess) for upstream target URL
-    if let Err(e) = state.config.governance.check_request(ThreatCategory::NetworkAccess, &state.config.upstream.base_url) {
+    if let Err(e) = state.config.governance.check_request(
+        ThreatCategory::NetworkAccess,
+        &state.config.upstream.base_url,
+    ) {
         state.metrics.inc_policy_block();
         audit.outcome = RequestOutcome::BlockedPolicy;
         audit.block_reason = Some(e.to_string());
@@ -327,11 +350,9 @@ async fn chat_completions_handler(
     }
     // 3. Tool security: allow only approved tool names
     if let Some(tools) = payload.get("tools") {
-        let tools = tools.as_array().ok_or_else(|| {
-            GatewayError::BadRequest(
-                "'tools' must be an array".to_string(),
-            )
-        })?;
+        let tools = tools
+            .as_array()
+            .ok_or_else(|| GatewayError::BadRequest("'tools' must be an array".to_string()))?;
 
         for tool in tools {
             if tool.get("type").and_then(|value| value.as_str()) != Some("function") {
@@ -345,9 +366,7 @@ async fn chat_completions_handler(
                 .and_then(|function| function.get("name"))
                 .and_then(|name| name.as_str())
                 .ok_or_else(|| {
-                    GatewayError::BadRequest(
-                        "Each tool must have a function name".to_string(),
-                    )
+                    GatewayError::BadRequest("Each tool must have a function name".to_string())
                 })?;
 
             if !state
@@ -359,15 +378,11 @@ async fn chat_completions_handler(
             {
                 state.metrics.inc_policy_block();
                 audit.outcome = RequestOutcome::BlockedPolicy;
-                audit.block_reason =
-                    Some(format!("Tool '{}' is not allowed", name));
+                audit.block_reason = Some(format!("Tool '{}' is not allowed", name));
                 audit.emit();
 
                 return Err(GatewayError::SecurityBlocked {
-                    reason: format!(
-                        "Tool '{}' is not in the allowed tools list",
-                        name
-                    ),
+                    reason: format!("Tool '{}' is not in the allowed tools list", name),
                     category: "ToolExecution".to_string(),
                 });
             }
@@ -375,47 +390,47 @@ async fn chat_completions_handler(
     }
 
     let model_name = {
-        let obj = payload
-            .as_object_mut()
-            .ok_or_else(|| GatewayError::BadRequest("Request body must be a JSON object".to_string()))?;
+        let obj = payload.as_object_mut().ok_or_else(|| {
+            GatewayError::BadRequest("Request body must be a JSON object".to_string())
+        })?;
 
         let messages = obj
-    .get("messages")
-    .and_then(|value| value.as_array())
-    .filter(|messages| !messages.is_empty())
-    .ok_or_else(|| {
-        GatewayError::BadRequest(
-            "'messages' must be a non-empty array".to_string(),
-        )
-    })?;
+            .get("messages")
+            .and_then(|value| value.as_array())
+            .filter(|messages| !messages.is_empty())
+            .ok_or_else(|| {
+                GatewayError::BadRequest("'messages' must be a non-empty array".to_string())
+            })?;
 
-for (index, message) in messages.iter().enumerate() {
-    let valid_role = message
-        .get("role")
-        .and_then(|value| value.as_str())
-        .map(|role| {
-            matches!(
-                role,
-                "system" | "user" | "assistant" | "tool" | "developer"
-            )
-        })
-        .unwrap_or(false);
+        for (index, message) in messages.iter().enumerate() {
+            let valid_role = message
+                .get("role")
+                .and_then(|value| value.as_str())
+                .map(|role| matches!(role, "system" | "user" | "assistant" | "tool" | "developer"))
+                .unwrap_or(false);
 
-    if !valid_role {
-        return Err(GatewayError::BadRequest(
-            format!("Message at index {} has an invalid or missing role", index),
-        ));
-    }
+            if !valid_role {
+                return Err(GatewayError::BadRequest(format!(
+                    "Message at index {} has an invalid or missing role",
+                    index
+                )));
+            }
 
-    if message.get("content").is_none() {
-        return Err(GatewayError::BadRequest(
-            format!("Message at index {} is missing content", index),
-        ));
-    }
-}
+            if message.get("content").is_none() {
+                return Err(GatewayError::BadRequest(format!(
+                    "Message at index {} is missing content",
+                    index
+                )));
+            }
+        }
 
         // Default to configured model if not specified
-        if !obj.contains_key("model") || obj.get("model").and_then(|v| v.as_str()).map_or(false, str::is_empty) {
+        if !obj.contains_key("model")
+            || obj
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map_or(false, str::is_empty)
+        {
             obj.insert(
                 "model".to_string(),
                 serde_json::Value::String(state.config.upstream.default_model.clone()),
@@ -428,28 +443,34 @@ for (index, message) in messages.iter().enumerate() {
             .to_string()
     };
     audit.model = model_name.clone();
-    audit.streaming = payload.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    audit.streaming = payload
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     // 3. Inbound Security Inspection (Sub-Millisecond Guardrails)
     if let Some(messages) = payload.get_mut("messages").and_then(|m| m.as_array_mut()) {
         for msg in messages {
-    if let Some(content) = msg.get("content").and_then(|c| c.as_str()).map(str::to_owned) {
-    let (redacted_content, findings, elapsed_us) =
-            state.pii_scanner.redact(&content);
+            if let Some(content) = msg
+                .get("content")
+                .and_then(|c| c.as_str())
+                .map(str::to_owned)
+            {
+                let (redacted_content, findings, elapsed_us) = state.pii_scanner.redact(&content);
 
-    if !findings.is_empty() {
-        state.metrics.inc_inbound_pii_redaction();
-        
-        warn!(
-            findings_count = findings.len(),
-            latency_us = elapsed_us,
-            request_id = %request_id,
-            "Inbound PII detected and redacted"
-        );
-        msg["content"] = serde_json::Value::String(redacted_content.clone());
-    }
+                if !findings.is_empty() {
+                    state.metrics.inc_inbound_pii_redaction();
 
-    let report = state.injection_scanner.scan(&content);
+                    warn!(
+                        findings_count = findings.len(),
+                        latency_us = elapsed_us,
+                        request_id = %request_id,
+                        "Inbound PII detected and redacted"
+                    );
+                    msg["content"] = serde_json::Value::String(redacted_content.clone());
+                }
+
+                let report = state.injection_scanner.scan(&content);
                 audit.scan_latency_us += report.latency_micros;
                 if let gateway_core::Verdict::Block { reason, category } = report.verdict {
                     warn!(
@@ -475,7 +496,11 @@ for (index, message) in messages.iter().enumerate() {
 
     // 4. RAG Pipeline: Retrieve relevant context and enrich prompt if enabled
     if state.config.rag.enabled {
-        if let Err(e) = state.config.governance.check_request(ThreatCategory::RagPipeline, "rag://internal") {
+        if let Err(e) = state
+            .config
+            .governance
+            .check_request(ThreatCategory::RagPipeline, "rag://internal")
+        {
             state.metrics.inc_policy_block();
             audit.outcome = RequestOutcome::BlockedPolicy;
             audit.block_reason = Some(e.to_string());
@@ -487,7 +512,9 @@ for (index, message) in messages.iter().enumerate() {
             if let Some(messages) = payload.get_mut("messages").and_then(|m| m.as_array_mut()) {
                 let user_content = messages.iter().rev().find_map(|msg| {
                     if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
-                        msg.get("content").and_then(|c| c.as_str()).map(|s| s.to_string())
+                        msg.get("content")
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.to_string())
                     } else {
                         None
                     }
@@ -498,7 +525,8 @@ for (index, message) in messages.iter().enumerate() {
                     if !context_chunks.is_empty() {
                         state.metrics.inc_rag_retrieval();
                         audit.rag_retrieval_performed = true;
-                        let context_block = format!("[Retrieved Context]:\n{}", context_chunks.join("\n---\n"));
+                        let context_block =
+                            format!("[Retrieved Context]:\n{}", context_chunks.join("\n---\n"));
                         messages.insert(
                             0,
                             serde_json::json!({
@@ -594,16 +622,17 @@ for (index, message) in messages.iter().enumerate() {
         );
         response_headers.insert(
             "x-request-id",
-            request_id.parse().unwrap_or(header::HeaderValue::from_static("unknown")),
+            request_id
+                .parse()
+                .unwrap_or(header::HeaderValue::from_static("unknown")),
         );
 
         return Ok((status, response_headers, Body::from_stream(stream)).into_response());
     }
 
-    let mut body_bytes = upstream_res
-        .bytes()
-        .await
-        .map_err(|err| GatewayError::UpstreamConnectionFailed(format!("Failed to read upstream body: {}", err)))?;
+    let mut body_bytes = upstream_res.bytes().await.map_err(|err| {
+        GatewayError::UpstreamConnectionFailed(format!("Failed to read upstream body: {}", err))
+    })?;
 
     // 7. Outbound Security Inspection (PII & Secret Redaction)
     if status.is_success() && content_type.contains("application/json") {
@@ -613,7 +642,8 @@ for (index, message) in messages.iter().enumerate() {
                 for choice in choices {
                     if let Some(message) = choice.get_mut("message") {
                         if let Some(content) = message.get("content").and_then(|c| c.as_str()) {
-                            let (redacted, findings, elapsed_us) = state.pii_scanner.redact(content);
+                            let (redacted, findings, elapsed_us) =
+                                state.pii_scanner.redact(content);
                             if !findings.is_empty() {
                                 warn!(
                                     findings_count = findings.len(),
@@ -643,11 +673,15 @@ for (index, message) in messages.iter().enumerate() {
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         header::CONTENT_TYPE,
-        content_type.parse().unwrap_or(header::HeaderValue::from_static("application/json")),
+        content_type
+            .parse()
+            .unwrap_or(header::HeaderValue::from_static("application/json")),
     );
     response_headers.insert(
         "x-request-id",
-        request_id.parse().unwrap_or(header::HeaderValue::from_static("unknown")),
+        request_id
+            .parse()
+            .unwrap_or(header::HeaderValue::from_static("unknown")),
     );
 
     audit.emit();
@@ -661,14 +695,19 @@ async fn simple_chat_handler(
     Json(payload): Json<SimpleChatRequest>,
 ) -> Result<Json<SimpleChatResponse>, GatewayError> {
     if payload.prompt.trim().is_empty() {
-        return Err(GatewayError::BadRequest("Prompt cannot be empty".to_string()));
+        return Err(GatewayError::BadRequest(
+            "Prompt cannot be empty".to_string(),
+        ));
     }
 
     // 1. Authentication enforcement
     state.config.security.enforce_auth(&headers)?;
 
     // 2. Governance check (NetworkAccess)
-    state.config.governance.check_request(ThreatCategory::NetworkAccess, &state.config.upstream.base_url)?;
+    state.config.governance.check_request(
+        ThreatCategory::NetworkAccess,
+        &state.config.upstream.base_url,
+    )?;
 
     // 3. Inbound Security Inspection (Sub-Millisecond Guardrails)
     let report = state.injection_scanner.scan(&payload.prompt);
@@ -723,9 +762,12 @@ async fn simple_chat_handler(
         }
     };
 
-let mut final_prompt = sanitized_prompt.clone();
+    let mut final_prompt = sanitized_prompt.clone();
     if state.config.rag.enabled {
-        state.config.governance.check_request(ThreatCategory::RagPipeline, "rag://internal")?;
+        state
+            .config
+            .governance
+            .check_request(ThreatCategory::RagPipeline, "rag://internal")?;
 
         if let Some(ref rag_engine) = state.rag_engine {
             let context_chunks = rag_engine.search_text(&sanitized_prompt).await;
@@ -786,10 +828,9 @@ let mut final_prompt = sanitized_prompt.clone();
         )));
     }
 
-    let json_val: serde_json::Value = upstream_res
-        .json()
-        .await
-        .map_err(|e| GatewayError::Internal(format!("Failed to parse upstream response JSON: {}", e)))?;
+    let json_val: serde_json::Value = upstream_res.json().await.map_err(|e| {
+        GatewayError::Internal(format!("Failed to parse upstream response JSON: {}", e))
+    })?;
 
     // Extract message content from standard choices[0].message.content
     let response_text = json_val
@@ -813,14 +854,14 @@ let mut final_prompt = sanitized_prompt.clone();
     }
     let mut sanitized_json = json_val.clone();
 
-if let Some(content) = sanitized_json
-    .get_mut("choices")
-    .and_then(|c| c.get_mut(0))
-    .and_then(|c0| c0.get_mut("message"))
-    .and_then(|m| m.get_mut("content"))
-{
-    *content = serde_json::Value::String(sanitized_response.clone());
-}
+    if let Some(content) = sanitized_json
+        .get_mut("choices")
+        .and_then(|c| c.get_mut(0))
+        .and_then(|c0| c0.get_mut("message"))
+        .and_then(|m| m.get_mut("content"))
+    {
+        *content = serde_json::Value::String(sanitized_response.clone());
+    }
 
     Ok(Json(SimpleChatResponse {
         model,

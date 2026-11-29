@@ -107,37 +107,111 @@ impl SlidingWindowScanner {
         StreamDecision::Pass
     }
 
-    /// Extract text content delta from a standard SSE data line:
-    /// e.g. `data: {"choices":[{"delta":{"content":"hello"}}]}`
-    pub fn parse_sse_delta(line: &str) -> Option<String> {
+    /// Extract text content and tool-call arguments from an SSE data line.
+    pub fn parse_sse_delta(line: &str) -> Result<Option<Vec<String>>, String> {
         let trimmed = line.trim();
+
         if !trimmed.starts_with("data:") {
-            return None;
-        }
-        let payload = trimmed["data:".len()..].trim();
-        if payload == "[DONE]" || payload.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        let json: serde_json::Value = serde_json::from_str(payload).ok()?;
-        json.get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c0| c0.get("delta"))
-            .and_then(|d| d.get("content"))
-            .and_then(|cnt| cnt.as_str())
-            .map(|s| s.to_string())
+        let payload = trimmed["data:".len()..].trim();
+
+        if payload == "[DONE]" || payload.is_empty() {
+            return Ok(None);
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_str(payload).map_err(|_| "Malformed SSE JSON payload".to_string())?;
+
+        let mut text_parts = Vec::new();
+
+        let choices = json
+            .get("choices")
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| "Missing or invalid choices array".to_string())?;
+
+        if choices.is_empty() {
+            return Ok(Some(text_parts));
+        }
+
+        for choice in choices {
+            let delta = choice
+                .get("delta")
+                .or_else(|| choice.get("message"))
+                .ok_or_else(|| "Missing delta or message object".to_string())?;
+
+            if let Some(content) = delta.get("content") {
+                if !content.is_null() {
+                    let content = content
+                        .as_str()
+                        .ok_or_else(|| "Invalid delta content".to_string())?;
+
+                    text_parts.push(content.to_string());
+                }
+            }
+
+            if let Some(tool_calls) = delta.get("tool_calls") {
+                let tool_calls = tool_calls
+                    .as_array()
+                    .ok_or_else(|| "Invalid tool_calls array".to_string())?;
+
+                for tool_call in tool_calls {
+                    if let Some(arguments) = tool_call
+                        .get("function")
+                        .and_then(|function| function.get("arguments"))
+                    {
+                        let arguments = arguments
+                            .as_str()
+                            .ok_or_else(|| "Invalid tool-call arguments".to_string())?;
+
+                        text_parts.push(arguments.to_string());
+                    }
+                }
+            }
+
+            if let Some(arguments) = delta
+                .get("function_call")
+                .and_then(|function| function.get("arguments"))
+            {
+                let arguments = arguments
+                    .as_str()
+                    .ok_or_else(|| "Invalid function-call arguments".to_string())?;
+
+                text_parts.push(arguments.to_string());
+            }
+        }
+
+        Ok(Some(text_parts))
     }
 
-    /// Process a raw SSE chunk (which may contain one or multiple `data: ...` lines).
+    /// Process SSE events and scan all supported response content.
     pub fn process_sse_chunk(&mut self, chunk: &str) -> StreamDecision {
         for line in chunk.lines() {
-            if let Some(delta) = Self::parse_sse_delta(line) {
-                let decision = self.process_text(&delta);
-                if matches!(decision, StreamDecision::Kill { .. }) {
-                    return decision;
+            match Self::parse_sse_delta(line) {
+                Ok(Some(text_parts)) => {
+                    for text in text_parts {
+                        let decision = self.process_text(&text);
+
+                        if matches!(decision, StreamDecision::Kill { .. }) {
+                            return decision;
+                        }
+                    }
+                }
+
+                Ok(None) => {}
+
+                Err(reason) => {
+                    self.killed = true;
+
+                    return StreamDecision::Kill {
+                        reason,
+                        category: ViolationCategory::MaliciousPayload,
+                    };
                 }
             }
         }
+
         StreamDecision::Pass
     }
 }
@@ -152,30 +226,42 @@ mod tests {
         assert_eq!(scanner.process_text("Hello "), StreamDecision::Pass);
         assert_eq!(scanner.process_text("world! "), StreamDecision::Pass);
         assert_eq!(scanner.process_text("How can I "), StreamDecision::Pass);
-        assert_eq!(scanner.process_text("help you today?"), StreamDecision::Pass);
+        assert_eq!(
+            scanner.process_text("help you today?"),
+            StreamDecision::Pass
+        );
         assert!(!scanner.is_killed());
     }
 
     #[test]
     fn test_sliding_window_detects_secret_midstream() {
         let mut scanner = SlidingWindowScanner::new(100);
-        assert_eq!(scanner.process_text("Sure, here is your key: "), StreamDecision::Pass);
-        
+        assert_eq!(
+            scanner.process_text("Sure, here is your key: "),
+            StreamDecision::Pass
+        );
+
         let leak_chunk = "sk-live-51aBcDeFgHiJkLmNoPqRsTuVwXyZ123456789";
         let decision = scanner.process_text(leak_chunk);
         assert!(matches!(decision, StreamDecision::Kill { .. }));
         assert!(scanner.is_killed());
 
         // Subsequent chunks are immediately blocked
-        assert!(matches!(scanner.process_text("more text"), StreamDecision::Kill { .. }));
+        assert!(matches!(
+            scanner.process_text("more text"),
+            StreamDecision::Kill { .. }
+        ));
     }
 
     #[test]
     fn test_sliding_window_cross_chunk_secret_split() {
         let mut scanner = SlidingWindowScanner::new(100);
         // Secret split right across chunk boundary
-        assert_eq!(scanner.process_text("Here is token: sk-"), StreamDecision::Pass);
-        
+        assert_eq!(
+            scanner.process_text("Here is token: sk-"),
+            StreamDecision::Pass
+        );
+
         let second_half = "live-51aBcDeFgHiJkLmNoPqRsTuVwXyZ123456789";
         let decision = scanner.process_text(second_half);
         assert!(
@@ -199,7 +285,65 @@ mod tests {
 
     #[test]
     fn test_parse_sse_done_line() {
-        assert_eq!(SlidingWindowScanner::parse_sse_delta("data: [DONE]"), None);
-        assert_eq!(SlidingWindowScanner::parse_sse_delta(": ping"), None);
+        assert_eq!(
+            SlidingWindowScanner::parse_sse_delta("data: [DONE]"),
+            Ok(None)
+        );
+
+        assert_eq!(SlidingWindowScanner::parse_sse_delta(": ping"), Ok(None));
+    }
+
+    #[test]
+    fn test_sse_message_content_secret_is_blocked() {
+        let mut scanner = SlidingWindowScanner::new(200);
+
+        let sse = r#"data: {"choices":[{"message":{"content":"sk-live-51aBcDeFgHiJkLmNoPqRsTuVwXyZ123456789"}}]}"#;
+
+        let decision = scanner.process_sse_chunk(sse);
+
+        assert!(matches!(decision, StreamDecision::Kill { .. }));
+    }
+
+    #[test]
+    fn test_sse_tool_call_secret_is_blocked() {
+        let mut scanner = SlidingWindowScanner::new(200);
+
+        let first =
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"sk-"}}]}}]}"#;
+        let second = r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"live-51aBcDeFgHiJkLmNoPqRsTuVwXyZ123456789"}}]}}]}"#;
+
+        assert_eq!(scanner.process_sse_chunk(first), StreamDecision::Pass);
+
+        assert!(matches!(
+            scanner.process_sse_chunk(second),
+            StreamDecision::Kill { .. }
+        ));
+    }
+
+    #[test]
+    fn test_sse_malformed_json_is_blocked() {
+        let mut scanner = SlidingWindowScanner::new(200);
+
+        let malformed = r#"data: {"choices":[{"delta":{"content":"Hello"}"#;
+
+        assert!(matches!(
+            scanner.process_sse_chunk(malformed),
+            StreamDecision::Kill {
+                category: ViolationCategory::MaliciousPayload,
+                ..
+            }
+        ));
+
+        assert!(scanner.is_killed());
+    }
+
+    #[test]
+    fn test_sse_usage_only_chunk_is_allowed() {
+        let mut scanner = SlidingWindowScanner::new(200);
+
+        let usage_chunk =
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+
+        assert_eq!(scanner.process_sse_chunk(usage_chunk), StreamDecision::Pass);
     }
 }
