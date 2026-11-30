@@ -460,6 +460,9 @@ async fn chat_completions_handler(
 
                 if !findings.is_empty() {
                     state.metrics.inc_inbound_pii_redaction();
+                    audit.pii_redacted = true;
+                    audit.pii_findings_count += findings.len();
+
 
                     warn!(
                         findings_count = findings.len(),
