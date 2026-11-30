@@ -1,8 +1,10 @@
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use gateway_server::config::AppConfig;
 use gateway_server::proxy::{create_router, AppState};
 use http_body_util::BodyExt;
+use std::net::SocketAddr;
 use tower::ServiceExt;
 
 fn setup_test_app() -> axum::Router {
@@ -275,6 +277,105 @@ async fn test_rate_limit_blocks_21st_request() {
     }
 
     assert_eq!(last_status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn test_rate_limit_is_separate_for_each_client_ip() {
+    let app = setup_test_app();
+
+    let client_a = SocketAddr::from(([127, 0, 0, 1], 10001));
+    let client_b = SocketAddr::from(([127, 0, 0, 2], 10002));
+
+    // Client A uses all 20 allowed requests.
+    for _ in 0..20 {
+        let request = Request::builder()
+            .uri("/chat")
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(client_a))
+            .body(Body::from(r#"{"prompt":""}"#))
+            .unwrap();
+
+        let response = app.clone().oneshot(request).await.unwrap();
+
+        assert_ne!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    // Client B should still be allowed to make a request.
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(client_b))
+        .body(Body::from(r#"{"prompt":""}"#))
+        .unwrap();
+
+    let response = app.clone().oneshot(request).await.unwrap();
+
+    assert_ne!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Client A's 21st request should be blocked.
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(client_a))
+        .body(Body::from(r#"{"prompt":""}"#))
+        .unwrap();
+
+    let response = app.clone().oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+}
+
+#[tokio::test]
+async fn test_rate_limit_rejects_new_clients_when_tracking_is_full() {
+    let app = setup_test_app();
+
+    // Fill the tracking map with 10,000 different client IPs.
+    for index in 0..10_000_u32 {
+        let client_ip = SocketAddr::from((
+            [10, 0, (index / 256) as u8, (index % 256) as u8],
+            10000,
+        ));
+
+        let request = Request::builder()
+            .uri("/chat")
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(client_ip))
+            .body(Body::from(r#"{"prompt":""}"#))
+            .unwrap();
+
+        let response = app.clone().oneshot(request).await.unwrap();
+
+        assert_ne!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    // A new client should be rejected when the map is full.
+    let new_client = SocketAddr::from(([10, 0, 39, 16], 10000));
+
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .extension(ConnectInfo(new_client))
+        .body(Body::from(r#"{"prompt":""}"#))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 async fn fake_upstream() -> axum::Json<serde_json::Value> {

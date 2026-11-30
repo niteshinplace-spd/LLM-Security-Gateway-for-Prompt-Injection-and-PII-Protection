@@ -5,7 +5,7 @@ use crate::config::{AppConfig, ThreatCategory};
 use crate::error::GatewayError;
 use crate::rag::RagEngine;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,7 +15,8 @@ use gateway_core::{
     StreamDecision,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -29,7 +30,7 @@ pub struct AppState {
     pub pii_scanner: Arc<PiiScanner>,
     pub rag_engine: Option<Arc<RagEngine>>,
     pub metrics: SharedMetrics,
-    pub rate_limit_requests: Arc<Mutex<VecDeque<Instant>>>,
+    pub rate_limit_requests: Arc<Mutex<HashMap<IpAddr, VecDeque<Instant>>>>,
 }
 
 impl AppState {
@@ -62,7 +63,7 @@ impl AppState {
             pii_scanner: Arc::new(PiiScanner::new()),
             rag_engine,
             metrics: Arc::new(GatewayMetrics::new()),
-            rate_limit_requests: Arc::new(Mutex::new(VecDeque::new())),
+            rate_limit_requests: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 }
@@ -93,6 +94,8 @@ pub struct HealthResponse {
 
 /// Build the Axum router with all proxy routes.
 
+const MAX_TRACKED_CLIENTS: usize = 10_000;
+
 async fn rate_limit_middleware(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -100,7 +103,12 @@ async fn rate_limit_middleware(
 ) -> Response {
     let now = Instant::now();
 
-    // Keep the mutex lock inside this block.
+    let client_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| address.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
     let allowed = {
         let mut requests = match state.rate_limit_requests.lock() {
             Ok(requests) => requests,
@@ -110,23 +118,37 @@ async fn rate_limit_middleware(
             }
         };
 
-        // Remove requests older than 60 seconds.
-        while let Some(oldest) = requests.front() {
-            if now.duration_since(*oldest) >= Duration::from_secs(60) {
-                requests.pop_front();
-            } else {
-                break;
+        // Remove expired request queues from inactive clients.
+        requests.retain(|_, timestamps| {
+            while let Some(oldest) = timestamps.front() {
+                if now.duration_since(*oldest) >= Duration::from_secs(60) {
+                    timestamps.pop_front();
+                } else {
+                    break;
+                }
             }
-        }
 
-        // Allow at most 20 requests in the 60-second window.
-        if requests.len() >= 20 {
+            !timestamps.is_empty()
+        });
+
+// Reject new clients if the tracking map is full.
+if !requests.contains_key(&client_ip)
+    && requests.len() >= MAX_TRACKED_CLIENTS
+{
+    return GatewayError::RateLimited.into_response();
+}
+
+// Get this client's request history.
+let client_requests = requests.entry(client_ip).or_default();
+
+        // Allow at most 20 requests in 60 seconds per client.
+        if client_requests.len() >= 20 {
             false
         } else {
-            requests.push_back(now);
+            client_requests.push_back(now);
             true
         }
-    }; // The mutex lock is released here.
+    };
 
     if !allowed {
         return GatewayError::RateLimited.into_response();
