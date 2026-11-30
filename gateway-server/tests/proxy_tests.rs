@@ -288,6 +288,113 @@ async fn fake_upstream() -> axum::Json<serde_json::Value> {
     }))
 }
 
+async fn fake_upstream_email() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Contact john.doe@example.com for help."
+            }
+        }]
+    }))
+}
+
+#[tokio::test]
+async fn test_chat_redacts_email_in_upstream_response() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(fake_upstream_email),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.upstream.base_url = format!("http://{}", address);
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"prompt":"Tell me something harmless."}"#))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(
+        json["response"],
+        "Contact [REDACTED_EMAIL] for help."
+    );
+    assert_eq!(
+        json["raw"]["choices"][0]["message"]["content"],
+        "Contact [REDACTED_EMAIL] for help."
+    );
+}
+
+#[tokio::test]
+async fn test_chat_completions_redacts_email_in_upstream_response() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(fake_upstream_email),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.upstream.base_url = format!("http://{}", address);
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let payload = serde_json::json!({
+        "model": "llama3.2:3b",
+        "messages": [{
+            "role": "user",
+            "content": "Tell me something harmless."
+        }]
+    });
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(
+        json["choices"][0]["message"]["content"],
+        "Contact [REDACTED_EMAIL] for help."
+    );
+}
+
 #[tokio::test]
 async fn test_chat_redacts_api_key_in_upstream_response() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
