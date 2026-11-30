@@ -183,6 +183,158 @@ async fn metrics_handler(State(state): State<AppState>, headers: HeaderMap) -> i
 /// Blocks the response if a security violation or size limit is detected.
 
 const MAX_SECURE_STREAM_BYTES: usize = 1024 * 1024; // 1 MB
+/// Redact PII across complete SSE text fields, including text split between events.
+fn redact_sse_pii(body: &[u8], pii_scanner: &PiiScanner) -> Result<(Vec<u8>, usize), String> {
+    let text = String::from_utf8_lossy(body);
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let mut parsed: Vec<Option<serde_json::Value>> = vec![None; lines.len()];
+
+    // Each lane represents one logical text field across multiple SSE events.
+    let mut lanes: std::collections::BTreeMap<String, Vec<(usize, String, String)>> =
+        std::collections::BTreeMap::new();
+
+    for (line_index, line) in lines.iter().enumerate() {
+        let without_newline = line.strip_suffix('\n').unwrap_or(line);
+        let without_newline = without_newline
+            .strip_suffix('\r')
+            .unwrap_or(without_newline);
+
+        let Some(payload) = without_newline.strip_prefix("data:") else {
+            continue;
+        };
+
+        let payload = payload.trim();
+
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+
+        let json: serde_json::Value = serde_json::from_str(payload)
+            .map_err(|_| "Malformed SSE JSON payload during PII redaction".to_string())?;
+
+        let Some(choices) = json.get("choices").and_then(|value| value.as_array()) else {
+            // Preserve non-choice events, such as usage metadata.
+            continue;
+        };
+
+        for (choice_index, choice) in choices.iter().enumerate() {
+            let (container_name, content) = if let Some(delta) = choice.get("delta") {
+                ("delta", delta)
+            } else if let Some(message) = choice.get("message") {
+                ("message", message)
+            } else {
+                continue;
+            };
+
+            if let Some(value) = content.get("content").and_then(|value| value.as_str()) {
+                let pointer = format!("/choices/{choice_index}/{container_name}/content");
+                lanes
+                    .entry(format!("content:{choice_index}"))
+                    .or_default()
+                    .push((line_index, pointer, value.to_string()));
+            }
+
+            if let Some(tool_calls) = content.get("tool_calls").and_then(|value| value.as_array()) {
+                for (tool_index, tool_call) in tool_calls.iter().enumerate() {
+                    if let Some(value) = tool_call
+                        .get("function")
+                        .and_then(|function| function.get("arguments"))
+                        .and_then(|value| value.as_str())
+                    {
+                        let pointer = format!(
+                            "/choices/{choice_index}/{container_name}/tool_calls/{tool_index}/function/arguments"
+                        );
+
+                        lanes
+                            .entry(format!("tool:{choice_index}:{tool_index}"))
+                            .or_default()
+                            .push((line_index, pointer, value.to_string()));
+                    }
+                }
+            }
+
+            if let Some(value) = content
+                .get("function_call")
+                .and_then(|function| function.get("arguments"))
+                .and_then(|value| value.as_str())
+            {
+                let pointer =
+                    format!("/choices/{choice_index}/{container_name}/function_call/arguments");
+
+                lanes
+                    .entry(format!("function:{choice_index}"))
+                    .or_default()
+                    .push((line_index, pointer, value.to_string()));
+            }
+        }
+
+        parsed[line_index] = Some(json);
+    }
+
+    let mut findings_count = 0;
+
+    for entries in lanes.values() {
+        let combined: String = entries.iter().map(|(_, _, value)| value.as_str()).collect();
+
+        let (redacted, findings, _) = pii_scanner.redact(&combined);
+        findings_count += findings.len();
+
+        if findings.is_empty() {
+            continue;
+        }
+
+        for (entry_index, (line_index, pointer, _)) in entries.iter().enumerate() {
+            let replacement = if entry_index == 0 {
+                redacted.as_str()
+            } else {
+                ""
+            };
+
+            let json = parsed[*line_index]
+                .as_mut()
+                .ok_or_else(|| "Missing parsed SSE event during redaction".to_string())?;
+
+            let target = json
+                .pointer_mut(pointer)
+                .ok_or_else(|| "Missing SSE text field during redaction".to_string())?;
+
+            *target = serde_json::Value::String(replacement.to_string());
+        }
+    }
+
+    // Rebuild only the JSON data lines. Keep event metadata and line endings.
+    for (line_index, json) in parsed.iter().enumerate() {
+        let Some(json) = json else {
+            continue;
+        };
+
+        let original = &lines[line_index];
+        let ending = if original.ends_with("\r\n") {
+            "\r\n"
+        } else if original.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+
+        let without_ending = original.strip_suffix(ending).unwrap_or(original);
+        let payload = without_ending
+            .strip_prefix("data:")
+            .ok_or_else(|| "Invalid SSE data line during rebuilding".to_string())?;
+
+        let whitespace: String = payload
+            .chars()
+            .take_while(|character| *character == ' ' || *character == '\t')
+            .collect();
+
+        let serialized = serde_json::to_string(json)
+            .map_err(|error| format!("Failed to serialize redacted SSE event: {error}"))?;
+
+        lines[line_index] = format!("data:{whitespace}{serialized}{ending}");
+    }
+
+    Ok((lines.concat().into_bytes(), findings_count))
+}
 
 fn secure_stream_error(message: &'static str, error_type: &'static str, code: u16) -> Bytes {
     let response = format!(
@@ -196,6 +348,8 @@ fn secure_stream_error(message: &'static str, error_type: &'static str, code: u1
 fn create_secure_sse_stream_internal<S, E>(
     mut upstream_stream: S,
     metrics: Option<SharedMetrics>,
+    pii_scanner: Arc<PiiScanner>,
+    mut audit: Option<AuditRecord>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
@@ -224,6 +378,14 @@ where
                             metrics.inc_stream_kill();
                         }
 
+                        if let Some(mut record) = audit.take() {
+                            record.stream_killed = true;
+                            record.outcome = RequestOutcome::StreamKilled;
+                            record.block_reason =
+                                Some("Response exceeded the security scan size limit".to_string());
+                            record.emit();
+                        }
+
                         buffered.clear();
                         terminated = true;
 
@@ -241,6 +403,13 @@ where
                 std::task::Poll::Ready(Some(Err(err))) => {
                     // Never send a partially received response.
                     buffered.clear();
+
+                    if let Some(mut record) = audit.take() {
+                        record.outcome = RequestOutcome::UpstreamError;
+                        record.block_reason = Some(err.to_string());
+                        record.emit();
+                    }
+
                     terminated = true;
 
                     return std::task::Poll::Ready(Some(Err(std::io::Error::new(
@@ -256,10 +425,49 @@ where
 
                     match scanner.process_sse_chunk(&text) {
                         StreamDecision::Pass => {
-                            terminated = true;
+                            // Redact PII before sending the response.
+                            match redact_sse_pii(&body, &pii_scanner) {
+                                Ok((redacted_body, findings_count)) => {
+                                    if let Some(mut record) = audit.take() {
+                                        record.pii_redacted = findings_count > 0;
+                                        record.pii_findings_count = findings_count;
+                                        record.outcome = RequestOutcome::Allowed;
+                                        record.emit();
+                                    }
 
-                            // Send the response only after it passes scanning.
-                            return std::task::Poll::Ready(Some(Ok(Bytes::from(body))));
+                                    terminated = true;
+
+                                    return std::task::Poll::Ready(Some(Ok(Bytes::from(
+                                        redacted_body,
+                                    ))));
+                                }
+
+                                Err(error) => {
+                                    warn!(
+                                        error = %error,
+                                        "Secure stream PII redaction failed"
+                                    );
+
+                                    if let Some(metrics) = metrics.as_ref() {
+                                        metrics.inc_stream_kill();
+                                    }
+
+                                    if let Some(mut record) = audit.take() {
+                                        record.stream_killed = true;
+                                        record.outcome = RequestOutcome::StreamKilled;
+                                        record.block_reason = Some(error);
+                                        record.emit();
+                                    }
+
+                                    terminated = true;
+
+                                    return std::task::Poll::Ready(Some(Ok(secure_stream_error(
+                                        "Response could not be safely inspected",
+                                        "security_violation",
+                                        403,
+                                    ))));
+                                }
+                            }
                         }
 
                         StreamDecision::Kill { reason, category } => {
@@ -273,6 +481,13 @@ where
                                 metrics.inc_stream_kill();
                             }
 
+                            if let Some(mut record) = audit.take() {
+                                record.stream_killed = true;
+                                record.outcome = RequestOutcome::StreamKilled;
+                                record.block_reason = Some(reason);
+                                record.emit();
+                            }
+
                             terminated = true;
 
                             return std::task::Poll::Ready(Some(Ok(secure_stream_error(
@@ -283,7 +498,6 @@ where
                         }
                     }
                 }
-
                 std::task::Poll::Pending => {
                     return std::task::Poll::Pending;
                 }
@@ -299,18 +513,20 @@ where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    create_secure_sse_stream_internal(upstream_stream, None)
+    create_secure_sse_stream_internal(upstream_stream, None, Arc::new(PiiScanner::new()), None)
 }
 
 fn create_secure_sse_stream_tracked<S, E>(
     upstream_stream: S,
     metrics: SharedMetrics,
+    pii_scanner: Arc<PiiScanner>,
+    audit: AuditRecord,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    create_secure_sse_stream_internal(upstream_stream, Some(metrics))
+    create_secure_sse_stream_internal(upstream_stream, Some(metrics), pii_scanner, Some(audit))
 }
 
 /// POST /v1/chat/completions - Standard OpenAI-compatible proxy endpoint
@@ -463,7 +679,6 @@ async fn chat_completions_handler(
                     audit.pii_redacted = true;
                     audit.pii_findings_count += findings.len();
 
-
                     warn!(
                         findings_count = findings.len(),
                         latency_us = elapsed_us,
@@ -604,12 +819,16 @@ async fn chat_completions_handler(
 
     if is_stream && status.is_success() {
         audit.streaming = true;
-        // Note: stream_killed is updated asynchronously inside create_secure_sse_stream.
-        // We emit the audit record here before streaming begins (best-effort).
-        audit.emit();
 
         let metrics_clone = Arc::clone(&state.metrics);
-        let stream = create_secure_sse_stream_tracked(upstream_res.bytes_stream(), metrics_clone);
+        let pii_scanner = Arc::clone(&state.pii_scanner);
+
+        let stream = create_secure_sse_stream_tracked(
+            upstream_res.bytes_stream(),
+            metrics_clone,
+            pii_scanner,
+            audit,
+        );
         let mut response_headers = HeaderMap::new();
         response_headers.insert(
             header::CONTENT_TYPE,

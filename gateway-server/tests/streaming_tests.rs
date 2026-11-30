@@ -31,7 +31,11 @@ async fn test_secure_stream_safe_tokens_flow_through() {
             .push(String::from_utf8_lossy(&item.expect("Safe stream should succeed")).to_string());
     }
 
-    assert_eq!(collected.len(), 1, "Buffered response should be sent as one chunk");
+    assert_eq!(
+        collected.len(),
+        1,
+        "Buffered response should be sent as one chunk"
+    );
 
     let response = collected.join("");
 
@@ -156,4 +160,56 @@ async fn test_secure_stream_rejects_response_over_1mb() {
     assert!(response.contains("response_too_large"));
     assert!(response.contains("413"));
     assert!(!response.contains("AAAA"));
+}
+
+#[tokio::test]
+async fn test_secure_stream_redacts_email_address() {
+    let chunks: Vec<StreamItem> = vec![
+        Ok(Bytes::from(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Contact john.doe@example.com for details.\"}}]}\n\n",
+        )),
+        Ok(Bytes::from("data: [DONE]\n\n")),
+    ];
+
+    let upstream = stream::iter(chunks);
+    let mut secure_stream = create_secure_sse_stream(upstream);
+
+    let mut collected = Vec::new();
+
+    while let Some(item) = secure_stream.next().await {
+        collected.push(String::from_utf8_lossy(&item.expect("Stream should succeed")).to_string());
+    }
+
+    let response = collected.join("");
+
+    assert!(response.contains("[REDACTED_EMAIL]"));
+    assert!(!response.contains("john.doe@example.com"));
+}
+
+#[tokio::test]
+async fn test_secure_stream_redacts_email_split_across_events() {
+    let chunks: Vec<StreamItem> = vec![
+        Ok(Bytes::from(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Contact john.doe@\"}}]}\n\n",
+        )),
+        Ok(Bytes::from(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"example.com for details.\"}}]}\n\n",
+        )),
+        Ok(Bytes::from("data: [DONE]\n\n")),
+    ];
+
+    let upstream = stream::iter(chunks);
+    let mut secure_stream = create_secure_sse_stream(upstream);
+
+    let mut collected = Vec::new();
+
+    while let Some(item) = secure_stream.next().await {
+        collected.push(String::from_utf8_lossy(&item.expect("Stream should succeed")).to_string());
+    }
+
+    let response = collected.join("");
+
+    assert!(response.contains("[REDACTED_EMAIL]"));
+    assert!(!response.contains("john.doe@example.com"));
+    assert!(!response.contains("john.doe@"));
 }
