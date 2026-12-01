@@ -151,7 +151,9 @@ impl AppState {
         let mut client_builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.server.timeout_seconds))
             // Security: Disable automatic redirects to prevent token leakage.
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            // Security: Prevent environment-configured proxies from bypassing DNS pinning.
+            .no_proxy();
 
         // Pin hostname-based upstreams to their validated DNS addresses.
         if matches!(upstream_url.host(), Some(Host::Domain(_))) {
