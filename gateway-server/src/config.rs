@@ -91,10 +91,13 @@ impl SecurityConfig {
         if !self.require_auth {
             return Ok(());
         }
-        let expected = self.auth_token.as_ref().ok_or_else(|| GatewayError::SecurityBlocked {
-            reason: "Authentication token not configured".into(),
-            category: "Authentication".into(),
-        })?;
+        let expected = self
+            .auth_token
+            .as_ref()
+            .ok_or_else(|| GatewayError::SecurityBlocked {
+                reason: "Authentication token not configured".into(),
+                category: "Authentication".into(),
+            })?;
         let provided = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
@@ -135,7 +138,11 @@ impl Default for GovernanceConfig {
 impl GovernanceConfig {
     /// Enforces the default‑deny policy.
     /// Returns Ok(()) if the request is allowed, otherwise a `GatewayError::SecurityBlocked`.
-    pub fn check_request(&self, category: ThreatCategory, target: &str) -> Result<(), GatewayError> {
+    pub fn check_request(
+        &self,
+        category: ThreatCategory,
+        target: &str,
+    ) -> Result<(), GatewayError> {
         // If default deny is disabled, everything passes.
         if !self.default_deny {
             return Ok(());
@@ -145,7 +152,10 @@ impl GovernanceConfig {
             return Ok(());
         }
         // Deny by default.
-        let reason = format!("Blocked {:?} request to '{}' by default‑deny policy", category, target);
+        let reason = format!(
+            "Blocked {:?} request to '{}' by default‑deny policy",
+            category, target
+        );
         warn!(category = ?category, target = %target, "Governance block");
         Err(GatewayError::SecurityBlocked {
             reason,
@@ -298,6 +308,9 @@ impl AppConfig {
             config.rag.embedding_model = model;
         }
 
+        // Validate the upstream URL before accepting the configuration.
+        config.validate_upstream_url()?;
+
         Ok(config)
     }
 
@@ -320,9 +333,9 @@ impl AppConfig {
             ));
         }
 
-        // 1. Check cloud metadata IP (169.254.169.254 or link-local 169.254.x.x)
+        // Check cloud metadata and link-local addresses.
         if self.security.block_cloud_metadata {
-            if host.starts_with("169.254.") || host.eq_ignore_ascii_case("metadata.google.internal") {
+            if host.eq_ignore_ascii_case("metadata.google.internal") {
                 return Err(ConfigError::SsrfBlocked(format!(
                     "Access to cloud metadata address '{}' is strictly prohibited",
                     host
@@ -330,18 +343,117 @@ impl AppConfig {
             }
         }
 
-        // 2. Check localhost if disallowed
-        if !self.security.allow_localhost {
-            if host == "127.0.0.1"
-                || host == "localhost"
-                || host == "::1"
-                || host.starts_with("127.")
-            {
-                return Err(ConfigError::SsrfBlocked(format!(
-                    "Access to localhost '{}' is disabled in current configuration",
-                    host
-                )));
+        // Check literal IP addresses.
+        let ip_host = host.trim_start_matches('[').trim_end_matches(']');
+
+        if let Ok(ip) = ip_host.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(ipv4) => {
+                    if self.security.block_cloud_metadata && ipv4.is_link_local() {
+                        return Err(ConfigError::SsrfBlocked(format!(
+                            "Access to cloud metadata or link-local address '{}' is prohibited",
+                            host
+                        )));
+                    }
+
+                    if ipv4.is_loopback() && !self.security.allow_localhost {
+                        return Err(ConfigError::SsrfBlocked(format!(
+                            "Access to localhost '{}' is disabled",
+                            host
+                        )));
+                    }
+
+                    let octets = ipv4.octets();
+
+                    if ipv4.is_private()
+                        || ipv4.is_unspecified()
+                        || ipv4.is_multicast()
+                        || ipv4 == std::net::Ipv4Addr::BROADCAST
+                        || octets[0] == 0
+                        || octets[0] >= 240
+                        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                        || (octets[0] == 192
+                            && octets[1] == 0
+                            && (octets[2] == 0 || octets[2] == 2))
+                        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+                        || (octets[0] == 198 && octets[1] == 18)
+                        || (octets[0] == 198 && octets[1] == 19)
+                        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+                    {
+                        return Err(ConfigError::SsrfBlocked(format!(
+                            "Access to private or reserved IP address '{}' is prohibited",
+                            host
+                        )));
+                    }
+                }
+                std::net::IpAddr::V6(ipv6) => {
+                    let segments = ipv6.segments();
+
+                    if let Some(ipv4) = ipv6.to_ipv4_mapped() {
+                        let octets = ipv4.octets();
+
+                        if (self.security.block_cloud_metadata && ipv4.is_link_local())
+                            || (ipv4.is_loopback() && !self.security.allow_localhost)
+                            || ipv4.is_private()
+                            || ipv4.is_unspecified()
+                            || ipv4.is_multicast()
+                            || ipv4 == std::net::Ipv4Addr::BROADCAST
+                            || octets[0] == 0
+                            || octets[0] >= 240
+                            || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                            || (octets[0] == 192
+                                && octets[1] == 0
+                                && (octets[2] == 0 || octets[2] == 2))
+                            || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+                            || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+                            || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                            || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+                        {
+                            return Err(ConfigError::SsrfBlocked(format!(
+                                "Access to private or reserved IPv4 address '{}' is prohibited",
+                                host
+                            )));
+                        }
+                    }
+                    if self.security.block_cloud_metadata && ipv6.is_unicast_link_local() {
+                        return Err(ConfigError::SsrfBlocked(format!(
+                            "Access to link-local address '{}' is prohibited",
+                            host
+                        )));
+                    }
+
+                    if ipv6.is_loopback() && !self.security.allow_localhost {
+                        return Err(ConfigError::SsrfBlocked(format!(
+                            "Access to localhost '{}' is disabled",
+                            host
+                        )));
+                    }
+
+                    if ipv6.is_unique_local()
+                        || ipv6.is_unspecified()
+                        || ipv6.is_multicast()
+                        || segments[0] == 0x2002 // Block 6to4 addresses.
+                        || (segments[0] == 0x2001 && segments[1] == 0)
+                    // Block Teredo addresses.
+                    {
+                        return Err(ConfigError::SsrfBlocked(format!(
+                            "Access to private or reserved IP address '{}' is prohibited",
+                            host
+                        )));
+                    }
+                }
             }
+        }
+
+        // Check localhost hostname if disallowed.
+        if !self.security.allow_localhost
+            && host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        {
+            return Err(ConfigError::SsrfBlocked(format!(
+                "Access to localhost '{}' is disabled",
+                host
+            )));
         }
 
         Ok(())
@@ -396,5 +508,97 @@ mod tests {
         let res = config.validate_upstream_url();
         assert!(res.is_err());
         assert!(res.unwrap_err().to_string().contains("localhost"));
+    }
+
+    #[test]
+    fn test_private_ipv4_addresses_blocked() {
+        let mut config = AppConfig::default();
+
+        for address in ["http://192.168.1.1", "http://10.0.0.1", "http://172.16.0.1"] {
+            config.upstream.base_url = address.to_string();
+
+            assert!(
+                config.validate_upstream_url().is_err(),
+                "Expected private IP address {} to be blocked",
+                address
+            );
+        }
+    }
+
+    #[test]
+    fn test_private_ipv6_addresses_blocked() {
+        let mut config = AppConfig::default();
+
+        for address in ["http://[::]", "http://[fe80::1]", "http://[fc00::1]"] {
+            config.upstream.base_url = address.to_string();
+
+            assert!(
+                config.validate_upstream_url().is_err(),
+                "Expected IPv6 address {} to be blocked",
+                address
+            );
+        }
+    }
+
+    #[test]
+    fn test_ipv4_mapped_ipv6_addresses_blocked() {
+        let mut config = AppConfig::default();
+
+        config.security.allow_localhost = false;
+
+        for address in [
+            "http://[::ffff:127.0.0.1]",
+            "http://[::ffff:192.168.1.1]",
+            "http://[::ffff:192.0.2.1]",
+        ] {
+            config.upstream.base_url = address.to_string();
+
+            assert!(
+                config.validate_upstream_url().is_err(),
+                "Expected IPv4-mapped IPv6 address {} to be blocked",
+                address
+            );
+        }
+    }
+
+    #[test]
+    fn test_ipv6_transition_addresses_blocked() {
+        let mut config = AppConfig::default();
+
+        for address in [
+            "http://[2002:c0a8:0101::1]",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]",
+        ] {
+            config.upstream.base_url = address.to_string();
+
+            assert!(
+                config.validate_upstream_url().is_err(),
+                "Expected IPv6 transition address {} to be blocked",
+                address
+            );
+        }
+    }
+
+    #[test]
+    fn test_reserved_ipv4_addresses_blocked() {
+        let mut config = AppConfig::default();
+
+        for address in [
+            "http://192.0.0.1",
+            "http://192.0.2.1",
+            "http://192.88.99.1",
+            "http://198.18.0.1",
+            "http://198.51.100.1",
+            "http://203.0.113.1",
+            "http://100.64.0.1",
+        ] {
+            config.upstream.base_url = address.to_string();
+
+            assert!(
+                config.validate_upstream_url().is_err(),
+                "Expected reserved IPv4 address {} to be blocked",
+                address
+            );
+        }
     }
 }
