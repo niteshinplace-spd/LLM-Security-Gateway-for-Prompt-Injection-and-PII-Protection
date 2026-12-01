@@ -38,7 +38,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 4. Initialize shared application state & HTTP client
     let bind_addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
         .parse()
-        .map_err(|e| format!("Invalid socket address {}:{}: {}", config.server.host, config.server.port, e))?;
+        .map_err(|e| {
+            format!(
+                "Invalid socket address {}:{}: {}",
+                config.server.host, config.server.port, e
+            )
+        })?;
 
     let state = AppState::new(config)?;
 
@@ -56,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
+    )
     .await?;
 
     Ok(())

@@ -79,7 +79,10 @@ fn test_app_config_rag_enabled_override() {
 fn test_ingest_pipeline_fresh_engine_starts_empty() {
     let cfg = test_rag_config(8, 3);
     let engine = RagEngine::load(&cfg).expect("fresh RagEngine::load failed");
-    assert!(engine.docs.is_empty(), "A freshly created engine should have zero documents");
+    assert!(
+        engine.docs.is_empty(),
+        "A freshly created engine should have zero documents"
+    );
 }
 
 #[test]
@@ -89,7 +92,9 @@ fn test_ingest_pipeline_single_document() {
 
     let vec = norm_vec(8, 1.0);
     engine.index.insert(&vec, 0);
-    engine.docs.insert(0, "Integration test document".to_string());
+    engine
+        .docs
+        .insert(0, "Integration test document".to_string());
 
     assert_eq!(engine.docs.len(), 1);
     assert_eq!(engine.docs[&0], "Integration test document");
@@ -126,8 +131,7 @@ fn test_ingest_doc_map_json_roundtrip() {
     let json = serde_json::to_string_pretty(&docs).expect("serialise failed");
 
     // Deserialise (mirrors what RagEngine::load does when the json file exists).
-    let restored: HashMap<usize, String> =
-        serde_json::from_str(&json).expect("deserialise failed");
+    let restored: HashMap<usize, String> = serde_json::from_str(&json).expect("deserialise failed");
 
     assert_eq!(restored.len(), 3);
     assert_eq!(restored[&0], "First document");
@@ -139,8 +143,7 @@ fn test_ingest_doc_map_json_roundtrip() {
 fn test_ingest_doc_map_empty_roundtrip() {
     let docs: HashMap<usize, String> = HashMap::new();
     let json = serde_json::to_string(&docs).expect("serialise failed");
-    let restored: HashMap<usize, String> =
-        serde_json::from_str(&json).expect("deserialise failed");
+    let restored: HashMap<usize, String> = serde_json::from_str(&json).expect("deserialise failed");
     assert!(restored.is_empty());
 }
 
@@ -223,7 +226,10 @@ fn test_governance_rag_pipeline_category_allowed_when_deny_disabled() {
         allowlist: vec![],
     };
     let result = gov.check_request(ThreatCategory::RagPipeline, "rag://internal");
-    assert!(result.is_ok(), "RagPipeline should pass when default_deny=false");
+    assert!(
+        result.is_ok(),
+        "RagPipeline should pass when default_deny=false"
+    );
 }
 
 #[test]
@@ -240,7 +246,8 @@ fn test_governance_rag_pipeline_category_blocked_by_default_deny() {
     let err = result.unwrap_err().to_string();
     assert!(
         err.contains("RagPipeline"),
-        "Error should name the RagPipeline category; got: {}", err
+        "Error should name the RagPipeline category; got: {}",
+        err
     );
 }
 
@@ -271,7 +278,8 @@ async fn test_rag_top_k_zero_returns_empty() {
     let results = engine.search(&v).await;
     assert!(
         results.is_empty(),
-        "top_k=0 should yield no results, got: {:?}", results
+        "top_k=0 should yield no results, got: {:?}",
+        results
     );
 }
 
@@ -293,8 +301,5 @@ async fn test_rag_top_k_larger_than_corpus_returns_all_docs() {
         results.len() <= 3,
         "Cannot return more docs than were inserted"
     );
-    assert!(
-        !results.is_empty(),
-        "At least one doc should be returned"
-    );
+    assert!(!results.is_empty(), "At least one doc should be returned");
 }

@@ -29,7 +29,10 @@ async fn main() -> Result<()> {
     let docs_dir = env::var("RAG_DOCS_DIR").unwrap_or_else(|_| "./documents".to_string());
     let docs_path = PathBuf::from(&docs_dir);
     if !docs_path.is_dir() {
-        warn!("Documents directory does not exist or is not a directory: {}", docs_dir);
+        warn!(
+            "Documents directory does not exist or is not a directory: {}",
+            docs_dir
+        );
         return Ok(());
     }
 
@@ -60,11 +63,18 @@ async fn main() -> Result<()> {
     }
 
     // Persist the HNSW index and the document map.
-    rag_engine.index.save(&rag_cfg.index_path).context("Failed to save HNSW index")?;
+    rag_engine
+        .index
+        .save(&rag_cfg.index_path)
+        .context("Failed to save HNSW index")?;
     let docs_json_path = rag_cfg.index_path.with_extension("json");
-    let json = serde_json::to_string_pretty(&rag_engine.docs).context("Failed to serialize docs map")?;
+    let json =
+        serde_json::to_string_pretty(&rag_engine.docs).context("Failed to serialize docs map")?;
     fs::write(&docs_json_path, json).context("Failed to write document map file")?;
 
-    info!("RAG ingestion complete – {} documents indexed", rag_engine.docs.len());
+    info!(
+        "RAG ingestion complete – {} documents indexed",
+        rag_engine.docs.len()
+    );
     Ok(())
 }

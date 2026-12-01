@@ -11,8 +11,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use gateway_core::GatewayMetrics;
 use gateway_server::audit::{AuditRecord, RequestOutcome};
-use gateway_server::proxy::{AppState, create_router};
 use gateway_server::config::AppConfig;
+use gateway_server::proxy::{create_router, AppState};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -53,7 +53,11 @@ async fn test_metrics_endpoint_content_type_is_prometheus() {
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    assert!(ct.contains("text/plain"), "Expected text/plain, got: {}", ct);
+    assert!(
+        ct.contains("text/plain"),
+        "Expected text/plain, got: {}",
+        ct
+    );
 }
 
 #[tokio::test]
@@ -68,11 +72,26 @@ async fn test_metrics_endpoint_body_contains_expected_metrics() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body = String::from_utf8_lossy(&bytes);
 
-    assert!(body.contains("gateway_requests_total"), "Missing requests_total");
-    assert!(body.contains("gateway_injection_blocks_total"), "Missing injection_blocks");
-    assert!(body.contains("gateway_pii_redactions_total"), "Missing pii_redactions");
-    assert!(body.contains("gateway_stream_kills_total"), "Missing stream_kills");
-    assert!(body.contains("gateway_upstream_latency_mean_us"), "Missing latency gauge");
+    assert!(
+        body.contains("gateway_requests_total"),
+        "Missing requests_total"
+    );
+    assert!(
+        body.contains("gateway_injection_blocks_total"),
+        "Missing injection_blocks"
+    );
+    assert!(
+        body.contains("gateway_pii_redactions_total"),
+        "Missing pii_redactions"
+    );
+    assert!(
+        body.contains("gateway_stream_kills_total"),
+        "Missing stream_kills"
+    );
+    assert!(
+        body.contains("gateway_upstream_latency_mean_us"),
+        "Missing latency gauge"
+    );
     assert!(body.contains("# TYPE gateway_requests_total counter"));
     assert!(body.contains("# HELP gateway_requests_total"));
 }
@@ -96,7 +115,12 @@ async fn test_request_counter_increments_on_health() {
     app.oneshot(req).await.unwrap();
     // /health does not go through the chat handler so requests_total stays 0.
     // We verify the metrics object is accessible and zero.
-    assert_eq!(metrics.requests_total.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        metrics
+            .requests_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -108,7 +132,11 @@ fn test_shared_metrics_injection_block_counter() {
     let m = GatewayMetrics::new();
     m.inc_injection_block();
     m.inc_injection_block();
-    assert_eq!(m.injection_blocks_total.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(
+        m.injection_blocks_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
 }
 
 #[test]
@@ -188,7 +216,10 @@ fn test_audit_record_block_reason_absent_when_none() {
     let rec = AuditRecord::new("id-none", "/health");
     let json = serde_json::to_string(&rec).unwrap();
     // skip_serializing_if = "Option::is_none" must omit the field
-    assert!(!json.contains("block_reason"), "block_reason must be absent when None");
+    assert!(
+        !json.contains("block_reason"),
+        "block_reason must be absent when None"
+    );
 }
 
 // ---------------------------------------------------------------------------

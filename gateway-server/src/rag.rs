@@ -1,10 +1,10 @@
-use std::path::{Path, PathBuf};
-use std::collections::HashMap;
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use hnsw_rs::prelude::*;
-use tokio::sync::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::RwLock;
 
 /// Configuration for Retrieval‑Augmented Generation (RAG).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,13 +50,7 @@ pub struct VectorIndex {
 impl VectorIndex {
     /// Create a new empty index for vectors of dimensionality `dim`.
     pub fn new(dim: usize) -> Self {
-        let hnsw = Hnsw::<f32, DistCosine>::new(
-            16,
-            100_000,
-            16,
-            200,
-            DistCosine {},
-        );
+        let hnsw = Hnsw::<f32, DistCosine>::new(16, 100_000, 16, 200, DistCosine {});
         Self { hnsw, dim }
     }
 
@@ -87,7 +81,10 @@ impl VectorIndex {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rag_index");
+        let file_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rag_index");
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
         self.hnsw.file_dump(parent_dir, file_stem)?;
         Ok(())
@@ -96,7 +93,10 @@ impl VectorIndex {
     /// Load a persisted HNSW index from disk.
     pub fn load<P: AsRef<Path>>(path: P, dim: usize) -> Result<Self> {
         let path = path.as_ref();
-        let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rag_index");
+        let file_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rag_index");
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let reloader = Box::leak(Box::new(HnswIo::new(parent_dir, file_stem)));
         let hnsw: Hnsw<'static, f32, DistCosine> = reloader.load_hnsw_with_dist(DistCosine {})?;
@@ -225,7 +225,10 @@ mod tests {
     fn test_rag_config_defaults() {
         let cfg = RagConfig::default();
         assert!(!cfg.enabled, "RAG should be disabled by default");
-        assert_eq!(cfg.vector_dim, 384, "Default vector_dim should match MiniLM-L6-v2");
+        assert_eq!(
+            cfg.vector_dim, 384,
+            "Default vector_dim should match MiniLM-L6-v2"
+        );
         assert_eq!(cfg.top_k, 3);
         assert_eq!(cfg.index_path, PathBuf::from("./rag_index"));
         assert_eq!(cfg.embedding_model, "all-MiniLM-L6-v2");
@@ -279,8 +282,12 @@ mod tests {
     #[test]
     fn test_rag_engine_load_fresh_index() {
         let cfg = fresh_config(4, 2);
-        let engine = RagEngine::load(&cfg).expect("RagEngine::load should succeed for a fresh index");
-        assert!(engine.docs.is_empty(), "Freshly loaded engine should have no docs");
+        let engine =
+            RagEngine::load(&cfg).expect("RagEngine::load should succeed for a fresh index");
+        assert!(
+            engine.docs.is_empty(),
+            "Freshly loaded engine should have no docs"
+        );
     }
 
     #[test]
@@ -326,7 +333,10 @@ mod tests {
 
         let query = unit_vec(4);
         let results = engine.search(&query).await;
-        assert!(results.is_empty(), "Search on empty engine must return no results");
+        assert!(
+            results.is_empty(),
+            "Search on empty engine must return no results"
+        );
     }
 
     #[tokio::test]
@@ -385,7 +395,8 @@ mod tests {
         for r in &results {
             assert!(
                 r == "doc-zero" || r == "doc-two",
-                "Unexpected result: {}", r
+                "Unexpected result: {}",
+                r
             );
         }
     }

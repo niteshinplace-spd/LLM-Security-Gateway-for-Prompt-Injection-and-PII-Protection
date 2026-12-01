@@ -59,7 +59,10 @@ async fn test_chat_completions_missing_messages() {
     let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
 
     assert_eq!(json["error"]["type"], "invalid_request_error");
-    assert!(json["error"]["message"].as_str().unwrap().contains("messages"));
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("messages"));
 }
 
 #[tokio::test]
@@ -131,7 +134,10 @@ async fn test_injection_blocked_on_chat_completions() {
 
     assert_eq!(json["error"]["type"], "security_violation");
     assert_eq!(json["error"]["code"], 403);
-    assert!(json["error"]["message"].as_str().unwrap().contains("prompt injection"));
+    assert!(json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("prompt injection"));
 }
 
 #[tokio::test]
@@ -298,10 +304,7 @@ async fn test_rate_limit_is_separate_for_each_client_ip() {
 
         let response = app.clone().oneshot(request).await.unwrap();
 
-        assert_ne!(
-            response.status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     // Client B should still be allowed to make a request.
@@ -315,10 +318,7 @@ async fn test_rate_limit_is_separate_for_each_client_ip() {
 
     let response = app.clone().oneshot(request).await.unwrap();
 
-    assert_ne!(
-        response.status(),
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // Client A's 21st request should be blocked.
     let request = Request::builder()
@@ -332,7 +332,6 @@ async fn test_rate_limit_is_separate_for_each_client_ip() {
     let response = app.clone().oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-
 }
 
 #[tokio::test]
@@ -341,10 +340,8 @@ async fn test_rate_limit_rejects_new_clients_when_tracking_is_full() {
 
     // Fill the tracking map with 10,000 different client IPs.
     for index in 0..10_000_u32 {
-        let client_ip = SocketAddr::from((
-            [10, 0, (index / 256) as u8, (index % 256) as u8],
-            10000,
-        ));
+        let client_ip =
+            SocketAddr::from(([10, 0, (index / 256) as u8, (index % 256) as u8], 10000));
 
         let request = Request::builder()
             .uri("/chat")
@@ -356,10 +353,7 @@ async fn test_rate_limit_rejects_new_clients_when_tracking_is_full() {
 
         let response = app.clone().oneshot(request).await.unwrap();
 
-        assert_ne!(
-            response.status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     // A new client should be rejected when the map is full.
@@ -402,9 +396,7 @@ async fn fake_upstream_email() -> axum::Json<serde_json::Value> {
 
 #[tokio::test]
 async fn test_chat_redacts_email_in_upstream_response() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
 
     let upstream_app = axum::Router::new().route(
@@ -436,10 +428,7 @@ async fn test_chat_redacts_email_in_upstream_response() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-    assert_eq!(
-        json["response"],
-        "Contact [REDACTED_EMAIL] for help."
-    );
+    assert_eq!(json["response"], "Contact [REDACTED_EMAIL] for help.");
     assert_eq!(
         json["raw"]["choices"][0]["message"]["content"],
         "Contact [REDACTED_EMAIL] for help."
@@ -448,9 +437,7 @@ async fn test_chat_redacts_email_in_upstream_response() {
 
 #[tokio::test]
 async fn test_chat_completions_redacts_email_in_upstream_response() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
 
     let upstream_app = axum::Router::new().route(
@@ -498,15 +485,11 @@ async fn test_chat_completions_redacts_email_in_upstream_response() {
 
 #[tokio::test]
 async fn test_chat_redacts_api_key_in_upstream_response() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
 
-    let upstream_app = axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(fake_upstream),
-    );
+    let upstream_app =
+        axum::Router::new().route("/v1/chat/completions", axum::routing::post(fake_upstream));
 
     tokio::spawn(async move {
         axum::serve(listener, upstream_app).await.unwrap();
@@ -546,9 +529,7 @@ async fn test_chat_redacts_api_key_in_user_prompt() {
     let received_prompt = Arc::new(Mutex::new(String::new()));
     let received_prompt_clone = Arc::clone(&received_prompt);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
 
     let upstream_app = axum::Router::new().route(
@@ -606,8 +587,7 @@ async fn test_chat_redacts_api_key_in_user_prompt() {
         prompt_sent_upstream.is_empty(),
         "The request containing a secret must not reach the upstream server"
     );
-    }
-
+}
 
 #[tokio::test]
 async fn test_unapproved_tool_is_rejected() {
@@ -706,9 +686,7 @@ async fn test_unsupported_tool_type_is_rejected() {
 
 #[tokio::test]
 async fn test_approved_tool_passes_allowlist_check() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
 
     let upstream_app = axum::Router::new().route(
@@ -771,12 +749,8 @@ async fn test_approved_tool_passes_allowlist_check() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-    assert_eq!(
-        json["choices"][0]["message"]["content"],
-        "Tool approved"
-    );
+    assert_eq!(json["choices"][0]["message"]["content"], "Tool approved");
 }
-
 
 #[tokio::test]
 async fn test_empty_allowlist_rejects_tools() {

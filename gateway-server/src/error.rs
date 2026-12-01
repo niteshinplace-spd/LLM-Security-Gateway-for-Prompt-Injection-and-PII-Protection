@@ -20,10 +20,7 @@ pub enum GatewayError {
     UpstreamConnectionFailed(String),
 
     #[error("Security policy violation: {reason}")]
-    SecurityBlocked {
-        reason: String,
-        category: String,
-    },
+    SecurityBlocked { reason: String, category: String },
 
     #[error("Internal gateway error: {0}")]
     Internal(String),

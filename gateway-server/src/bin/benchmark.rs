@@ -25,7 +25,13 @@ struct BenchmarkResults {
     clean_count: usize,
 }
 
-fn calculate_percentiles(mut latencies: Vec<u64>, duration_secs: f64, blocked: usize, redacted: usize, clean: usize) -> BenchmarkResults {
+fn calculate_percentiles(
+    mut latencies: Vec<u64>,
+    duration_secs: f64,
+    blocked: usize,
+    redacted: usize,
+    clean: usize,
+) -> BenchmarkResults {
     latencies.sort_unstable();
     let total = latencies.len();
     let p50 = latencies[(total as f64 * 0.50) as usize];
@@ -76,7 +82,10 @@ async fn main() {
 
     for &concurrency in &concurrency_levels {
         let total_requests = 20_000;
-        println!(">>> Benchmarking Pipeline: {} total requests | Concurrency: {} workers", total_requests, concurrency);
+        println!(
+            ">>> Benchmarking Pipeline: {} total requests | Concurrency: {} workers",
+            total_requests, concurrency
+        );
 
         let requests_per_worker = total_requests / concurrency;
         let blocked_counter = Arc::new(AtomicUsize::new(0));
@@ -141,18 +150,54 @@ async fn main() {
             clean_counter.load(Ordering::Relaxed),
         );
 
-        println!("--------------------------------------------------------------------------------");
-        println!("  Throughput     : {:>10.2} req/sec", results.throughput_rps);
+        println!(
+            "--------------------------------------------------------------------------------"
+        );
+        println!(
+            "  Throughput     : {:>10.2} req/sec",
+            results.throughput_rps
+        );
         println!("  Duration       : {:>10.4} s", results.duration_secs);
-        println!("  Latency (p50)  : {:>10} µs ({:.3} ms)", results.p50_us, results.p50_us as f64 / 1000.0);
-        println!("  Latency (p90)  : {:>10} µs ({:.3} ms)", results.p90_us, results.p90_us as f64 / 1000.0);
-        println!("  Latency (p95)  : {:>10} µs ({:.3} ms)", results.p95_us, results.p95_us as f64 / 1000.0);
-        println!("  Latency (p99)  : {:>10} µs ({:.3} ms)", results.p99_us, results.p99_us as f64 / 1000.0);
-        println!("  Min / Max      : {:>10} µs / {:>6} µs", results.min_us, results.max_us);
-        println!("  Verdicts       : Clean: {} | Blocked: {} | Redacted: {}", results.clean_count, results.blocked_count, results.redacted_count);
+        println!(
+            "  Latency (p50)  : {:>10} µs ({:.3} ms)",
+            results.p50_us,
+            results.p50_us as f64 / 1000.0
+        );
+        println!(
+            "  Latency (p90)  : {:>10} µs ({:.3} ms)",
+            results.p90_us,
+            results.p90_us as f64 / 1000.0
+        );
+        println!(
+            "  Latency (p95)  : {:>10} µs ({:.3} ms)",
+            results.p95_us,
+            results.p95_us as f64 / 1000.0
+        );
+        println!(
+            "  Latency (p99)  : {:>10} µs ({:.3} ms)",
+            results.p99_us,
+            results.p99_us as f64 / 1000.0
+        );
+        println!(
+            "  Min / Max      : {:>10} µs / {:>6} µs",
+            results.min_us, results.max_us
+        );
+        println!(
+            "  Verdicts       : Clean: {} | Blocked: {} | Redacted: {}",
+            results.clean_count, results.blocked_count, results.redacted_count
+        );
         let meets_sla = results.p99_us < 1000;
-        println!("  Sub-ms SLA (<1ms at p99): {}", if meets_sla { "✅ PASSED (SUB-MILLISECOND)" } else { "❌ FAILED" });
-        println!("--------------------------------------------------------------------------------\n");
+        println!(
+            "  Sub-ms SLA (<1ms at p99): {}",
+            if meets_sla {
+                "✅ PASSED (SUB-MILLISECOND)"
+            } else {
+                "❌ FAILED"
+            }
+        );
+        println!(
+            "--------------------------------------------------------------------------------\n"
+        );
     }
 
     println!("================================================================================");

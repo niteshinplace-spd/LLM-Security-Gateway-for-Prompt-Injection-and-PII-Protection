@@ -137,7 +137,20 @@ fn seconds_to_datetime(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
         days -= days_in_year;
         y += 1;
     }
-    let month_days: [u64; 12] = [31, if is_leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let month_days: [u64; 12] = [
+        31,
+        if is_leap(y) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut mo: u64 = 1;
     for &md in &month_days {
         if days < md {

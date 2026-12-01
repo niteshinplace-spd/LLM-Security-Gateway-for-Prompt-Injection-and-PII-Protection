@@ -32,9 +32,10 @@ impl SensitiveKind {
 
     pub fn to_violation_category(&self) -> ViolationCategory {
         match self {
-            SensitiveKind::Email | SensitiveKind::Phone | SensitiveKind::Ssn | SensitiveKind::CreditCard => {
-                ViolationCategory::PiiLeak
-            }
+            SensitiveKind::Email
+            | SensitiveKind::Phone
+            | SensitiveKind::Ssn
+            | SensitiveKind::CreditCard => ViolationCategory::PiiLeak,
             SensitiveKind::ApiKey | SensitiveKind::SecretKey => ViolationCategory::SecretLeak,
         }
     }
@@ -75,20 +76,20 @@ impl PiiScanner {
         let phone_regex =Regex::new(r"(?x)(?:\+?91[-.\s]?)?[6-9]\d{4}[-.\s]?\d{5}|\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b")
         .expect("Failed to compile phone regex");
 
-        let ssn_regex = Regex::new(r"\b\d{3}-\d{2}-\d{4}\b")
-            .expect("Failed to compile SSN regex");
+        let ssn_regex = Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").expect("Failed to compile SSN regex");
 
         // 13 to 19 digits potentially separated by hyphens or spaces
         let credit_card_candidate_regex = Regex::new(r"\b(?:\d[ -]*?){13,19}\b")
             .expect("Failed to compile credit card candidate regex");
-        let openai_key_regex = Regex::new(r"\bsk(?:[-_](?:test|proj|live))?[-_][a-zA-Z0-9_-]{8,}\b")
-            .expect("Failed to compile OpenAI key regex");
+        let openai_key_regex =
+            Regex::new(r"\bsk(?:[-_](?:test|proj|live))?[-_][a-zA-Z0-9_-]{8,}\b")
+                .expect("Failed to compile OpenAI key regex");
 
-        let aws_key_regex = Regex::new(r"\bAKIA[0-9A-Z]{16}\b")
-            .expect("Failed to compile AWS key regex");
+        let aws_key_regex =
+            Regex::new(r"\bAKIA[0-9A-Z]{16}\b").expect("Failed to compile AWS key regex");
 
-        let github_pat_regex = Regex::new(r"\bghp_[a-zA-Z0-9]{36}\b")
-            .expect("Failed to compile GitHub PAT regex");
+        let github_pat_regex =
+            Regex::new(r"\bghp_[a-zA-Z0-9]{36}\b").expect("Failed to compile GitHub PAT regex");
 
         let private_key_regex = Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
             .expect("Failed to compile private key regex");
@@ -234,7 +235,11 @@ impl PiiScanner {
             return (Verdict::Allow, elapsed);
         }
 
-        if block_secrets && findings.iter().any(|f| f.category == ViolationCategory::SecretLeak) {
+        if block_secrets
+            && findings
+                .iter()
+                .any(|f| f.category == ViolationCategory::SecretLeak)
+        {
             return (
                 Verdict::Block {
                     reason: "Secret key or private credential detected in content".to_string(),
@@ -309,25 +314,25 @@ mod tests {
         let input = "Contact our lead at john.doe@company.org for details.";
         let (redacted, findings, elapsed) = scanner.redact(input);
 
-        assert_eq!(redacted, "Contact our lead at [REDACTED_EMAIL] for details.");
+        assert_eq!(
+            redacted,
+            "Contact our lead at [REDACTED_EMAIL] for details."
+        );
         assert_eq!(findings.len(), 1);
         assert!(elapsed > 0);
     }
     #[test]
-fn test_multiple_email_redaction() {
-    let scanner = PiiScanner::new();
+    fn test_multiple_email_redaction() {
+        let scanner = PiiScanner::new();
 
-    let input = "Contact john@company.org or jane@company.org";
+        let input = "Contact john@company.org or jane@company.org";
 
-    let (redacted, findings, _) = scanner.redact(input);
+        let (redacted, findings, _) = scanner.redact(input);
 
-    assert_eq!(
-        redacted,
-        "Contact [REDACTED_EMAIL] or [REDACTED_EMAIL]"
-    );
-    assert_eq!(findings.len(), 2);
+        assert_eq!(redacted, "Contact [REDACTED_EMAIL] or [REDACTED_EMAIL]");
+        assert_eq!(findings.len(), 2);
     }
-    
+
     #[test]
     fn test_phone_redaction() {
         let scanner = PiiScanner::new();
@@ -338,7 +343,7 @@ fn test_multiple_email_redaction() {
         assert!(!redacted.contains("(800) 123-4567"));
         assert_eq!(findings.len(), 2);
     }
-    
+
     #[test]
     fn test_indian_phone_redaction() {
         let scanner = PiiScanner::new();
@@ -351,8 +356,6 @@ fn test_multiple_email_redaction() {
         );
         assert_eq!(findings.len(), 1);
     }
-
-
 
     #[test]
     fn test_ssn_redaction() {
@@ -394,21 +397,18 @@ fn test_multiple_email_redaction() {
         let (redacted_aws, findings_aws, _) = scanner.redact(aws_key);
         assert_eq!(redacted_aws, "AWS_ACCESS_KEY_ID = [REDACTED_API_KEY]");
         assert_eq!(findings_aws[0].category, ViolationCategory::SecretLeak);
-        
+
         let fake_test_key = "Here is a test key: sk_test_1234567890abcdef1234567890";
         let (redacted_test, findings_test, _) = scanner.redact(fake_test_key);
 
-        assert_eq!(
-        redacted_test,
-        "Here is a test key: [REDACTED_API_KEY]"
-        );
+        assert_eq!(redacted_test, "Here is a test key: [REDACTED_API_KEY]");
         assert_eq!(findings_test.len(), 1);
         let short_test_key = "Short key: sk_test_4eGcVq3P4y2lG";
         let (redacted_short, findings_short, _) = scanner.redact(short_test_key);
 
         assert_eq!(redacted_short, "Short key: [REDACTED_API_KEY]");
         assert_eq!(findings_short.len(), 1);
-        }
+    }
 
     #[test]
     fn test_block_secrets_verdict() {

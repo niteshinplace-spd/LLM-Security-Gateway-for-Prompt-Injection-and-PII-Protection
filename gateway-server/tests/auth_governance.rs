@@ -1,11 +1,15 @@
 //! Phase 4 – Authentication and Governance tests
 
-use axum::{http::{self, HeaderMap, Request, StatusCode}, response::IntoResponse, Json};
-use tower::ServiceExt; // for `oneshot`
-use serde_json::json;
+use axum::{
+    http::{self, HeaderMap, Request, StatusCode},
+    response::IntoResponse,
+    Json,
+};
 use gateway_server::config::{AppConfig, ThreatCategory};
-use gateway_server::proxy::{create_router, AppState};
 use gateway_server::error::GatewayError;
+use gateway_server::proxy::{create_router, AppState};
+use serde_json::json;
+use tower::ServiceExt; // for `oneshot`
 
 #[tokio::test]
 async fn test_enforce_auth_success() {
@@ -23,7 +27,9 @@ async fn test_enforce_auth_success() {
     };
 
     // Directly test the method (unit test)
-    cfg.security.enforce_auth(&headers).expect("auth should succeed");
+    cfg.security
+        .enforce_auth(&headers)
+        .expect("auth should succeed");
 }
 
 #[tokio::test]
@@ -46,7 +52,9 @@ async fn test_governance_default_deny_block() {
     let mut cfg = AppConfig::default();
     cfg.governance.default_deny = true; // enforce deny
     cfg.governance.allowlist = vec![]; // nothing allowed
-    let res = cfg.governance.check_request(ThreatCategory::NetworkAccess, "http://example.com");
+    let res = cfg
+        .governance
+        .check_request(ThreatCategory::NetworkAccess, "http://example.com");
     assert!(res.is_err(), "governance should block by default deny");
     match res.unwrap_err() {
         GatewayError::SecurityBlocked { .. } => {}

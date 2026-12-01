@@ -76,7 +76,8 @@ impl GatewayMetrics {
     }
     #[inline]
     pub fn inc_inbound_pii_redaction(&self) {
-    self.inbound_pii_redactions_total.fetch_add(1, Ordering::Relaxed);
+        self.inbound_pii_redactions_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -92,8 +93,10 @@ impl GatewayMetrics {
     /// Record an upstream round-trip latency sample.
     pub fn record_upstream_latency(&self, duration: Duration) {
         let us = duration.as_micros() as u64;
-        self.upstream_latency_us_total.fetch_add(us, Ordering::Relaxed);
-        self.upstream_latency_samples.fetch_add(1, Ordering::Relaxed);
+        self.upstream_latency_us_total
+            .fetch_add(us, Ordering::Relaxed);
+        self.upstream_latency_samples
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     // --- Snapshot helpers ---
@@ -140,16 +143,66 @@ impl GatewayMetrics {
             };
         }
 
-        prom_counter!(out, "gateway_requests_total", "Total inbound requests received.", requests);
-        prom_counter!(out, "gateway_injection_blocks_total", "Requests blocked by prompt injection scanner.", inj_blocks);
-        prom_counter!(out, "gateway_policy_blocks_total", "Requests blocked by auth or governance policy.", pol_blocks);
-        prom_counter!(out, "gateway_pii_redactions_total", "PII/secret redactions applied to responses.", pii);
-        prom_counter!(out, "gateway_inbound_pii_redactions_total", "PII/secret redactions applied to incoming requests.", inbound_pii);
-        prom_counter!(out, "gateway_stream_kills_total", "SSE streams killed mid-flight by security scanner.", stream_kills);
-        prom_counter!(out, "gateway_rag_retrievals_total", "RAG context retrievals performed.", rag);
-        prom_gauge!(out, "gateway_upstream_latency_mean_us", "Mean upstream round-trip latency in microseconds.", mean_lat);
-        prom_counter!(out, "gateway_upstream_latency_us_total", "Cumulative upstream latency in microseconds.", lat_total);
-        prom_counter!(out, "gateway_upstream_latency_samples_total", "Number of upstream latency samples recorded.", lat_samples);
+        prom_counter!(
+            out,
+            "gateway_requests_total",
+            "Total inbound requests received.",
+            requests
+        );
+        prom_counter!(
+            out,
+            "gateway_injection_blocks_total",
+            "Requests blocked by prompt injection scanner.",
+            inj_blocks
+        );
+        prom_counter!(
+            out,
+            "gateway_policy_blocks_total",
+            "Requests blocked by auth or governance policy.",
+            pol_blocks
+        );
+        prom_counter!(
+            out,
+            "gateway_pii_redactions_total",
+            "PII/secret redactions applied to responses.",
+            pii
+        );
+        prom_counter!(
+            out,
+            "gateway_inbound_pii_redactions_total",
+            "PII/secret redactions applied to incoming requests.",
+            inbound_pii
+        );
+        prom_counter!(
+            out,
+            "gateway_stream_kills_total",
+            "SSE streams killed mid-flight by security scanner.",
+            stream_kills
+        );
+        prom_counter!(
+            out,
+            "gateway_rag_retrievals_total",
+            "RAG context retrievals performed.",
+            rag
+        );
+        prom_gauge!(
+            out,
+            "gateway_upstream_latency_mean_us",
+            "Mean upstream round-trip latency in microseconds.",
+            mean_lat
+        );
+        prom_counter!(
+            out,
+            "gateway_upstream_latency_us_total",
+            "Cumulative upstream latency in microseconds.",
+            lat_total
+        );
+        prom_counter!(
+            out,
+            "gateway_upstream_latency_samples_total",
+            "Number of upstream latency samples recorded.",
+            lat_samples
+        );
 
         out
     }
@@ -189,7 +242,6 @@ mod tests {
         assert_eq!(m.mean_upstream_latency_us(), 300);
     }
 
-    
     #[test]
     fn test_prometheus_text_contains_all_metrics() {
         let m = GatewayMetrics::new();
@@ -208,7 +260,6 @@ mod tests {
         assert!(text.contains("# TYPE gateway_requests_total counter"));
         assert!(text.contains("# TYPE gateway_upstream_latency_mean_us gauge"));
     }
-
 
     #[test]
     fn test_metrics_arc_shared_across_threads() {

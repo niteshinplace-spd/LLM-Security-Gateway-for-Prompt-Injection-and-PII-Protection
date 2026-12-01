@@ -13,10 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 /// 4. Converts to lowercase for case-insensitive matching.
 pub fn normalize_for_scan(input: &str) -> String {
     // 1. Strip zero-width & invisible directionality characters
-    let filtered: String = input
-        .chars()
-        .filter(|&c| !is_invisible_char(c))
-        .collect();
+    let filtered: String = input.chars().filter(|&c| !is_invisible_char(c)).collect();
 
     // 2. Unicode NFKC normalization
     let nfkc_normalized: String = filtered.nfkc().collect();
