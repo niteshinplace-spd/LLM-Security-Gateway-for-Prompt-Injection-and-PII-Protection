@@ -1078,6 +1078,7 @@ async fn simple_chat_handler(
 
     // 3. Inbound Security Inspection (Sub-Millisecond Guardrails)
     let report = state.injection_scanner.scan(&payload.prompt);
+
     if let gateway_core::Verdict::Block { reason, category } = report.verdict {
         warn!(
             reason = %reason,
