@@ -1004,32 +1004,22 @@ async fn chat_completions_handler(
     // 7. Outbound Security Inspection (PII & Secret Redaction)
     if status.is_success() && content_type.contains("application/json") {
         if let Ok(mut json_body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-            let mut modified = false;
-            if let Some(choices) = json_body.get_mut("choices").and_then(|c| c.as_array_mut()) {
-                for choice in choices {
-                    if let Some(message) = choice.get_mut("message") {
-                        if let Some(content) = message.get("content").and_then(|c| c.as_str()) {
-                            let (redacted, findings, elapsed_us) =
-                                state.pii_scanner.redact(content);
-                            if !findings.is_empty() {
-                                warn!(
-                                    findings_count = findings.len(),
-                                    latency_us = elapsed_us,
-                                    request_id = %request_id,
-                                    "Redacted sensitive PII / secret leak in chat completion response"
-                                );
-                                state.metrics.inc_pii_redaction();
-                                audit.pii_redacted = true;
-                                audit.pii_findings_count += findings.len();
-                                message["content"] = serde_json::Value::String(redacted);
-                                modified = true;
-                            }
-                        }
-                    }
-                }
+            let redactions = redact_json_response_fields(&mut json_body, &state.pii_scanner);
+
+            for (findings_count, elapsed_us) in &redactions {
+                warn!(
+                    findings_count = *findings_count,
+                    latency_us = *elapsed_us,
+                    request_id = %request_id,
+                    "Redacted sensitive PII / secret leak in chat completion response"
+                );
+
+                state.metrics.inc_pii_redaction();
+                audit.pii_redacted = true;
+                audit.pii_findings_count += findings_count;
             }
 
-            if modified {
+            if !redactions.is_empty() {
                 if let Ok(serialized) = serde_json::to_vec(&json_body) {
                     body_bytes = serialized.into();
                 }
@@ -1236,6 +1226,123 @@ async fn simple_chat_handler(
         response: sanitized_response,
         raw: sanitized_json,
     }))
+}
+
+/// Redact sensitive strings from non-streaming chat completion responses.
+fn redact_json_response_fields(
+    json_body: &mut serde_json::Value,
+    scanner: &PiiScanner,
+) -> Vec<(usize, u64)> {
+    fn redact_field(value: &mut serde_json::Value, scanner: &PiiScanner) -> Option<(usize, u64)> {
+        let content = value.as_str()?;
+
+        let (redacted, findings, elapsed_us) = scanner.redact(content);
+
+        if findings.is_empty() {
+            return None;
+        }
+
+        let count = findings.len();
+        *value = serde_json::Value::String(redacted);
+
+        Some((count, elapsed_us))
+    }
+
+    let mut redactions = Vec::new();
+
+    if let Some(choices) = json_body
+        .get_mut("choices")
+        .and_then(|value| value.as_array_mut())
+    {
+        for choice in choices {
+            if let Some(message) = choice.get_mut("message") {
+                // Redact normal message content.
+                if let Some(content) = message.get_mut("content") {
+                    if let Some(result) = redact_field(content, scanner) {
+                        redactions.push(result);
+                    }
+                }
+
+                // Redact modern tool-call arguments.
+                if let Some(tool_calls) = message
+                    .get_mut("tool_calls")
+                    .and_then(|value| value.as_array_mut())
+                {
+                    for tool_call in tool_calls {
+                        if let Some(arguments) = tool_call
+                            .get_mut("function")
+                            .and_then(|function| function.get_mut("arguments"))
+                        {
+                            if let Some(result) = redact_field(arguments, scanner) {
+                                redactions.push(result);
+                            }
+                        }
+                    }
+                }
+
+                // Redact legacy function-call arguments.
+                if let Some(arguments) = message
+                    .get_mut("function_call")
+                    .and_then(|function| function.get_mut("arguments"))
+                {
+                    if let Some(result) = redact_field(arguments, scanner) {
+                        redactions.push(result);
+                    }
+                }
+            }
+        }
+    }
+
+    redactions
+}
+
+#[cfg(test)]
+mod outbound_pii_tests {
+    use super::*;
+
+    #[test]
+    fn test_tool_call_arguments_are_redacted() {
+        let scanner = PiiScanner::new();
+
+        let mut response = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "function": {
+                            "arguments": "{\"email\":\"tool-leak@example.com\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+
+        let redactions = redact_json_response_fields(&mut response, &scanner);
+        let output = response.to_string();
+
+        assert!(!output.contains("tool-leak@example.com"));
+        assert!(!redactions.is_empty());
+    }
+
+    #[test]
+    fn test_legacy_function_call_arguments_are_redacted() {
+        let scanner = PiiScanner::new();
+
+        let mut response = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "function_call": {
+                        "arguments": "{\"email\":\"legacy-leak@example.com\"}"
+                    }
+                }
+            }]
+        });
+
+        let redactions = redact_json_response_fields(&mut response, &scanner);
+        let output = response.to_string();
+
+        assert!(!output.contains("legacy-leak@example.com"));
+        assert!(!redactions.is_empty());
+    }
 }
 
 #[cfg(test)]

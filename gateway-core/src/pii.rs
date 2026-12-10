@@ -91,8 +91,10 @@ impl PiiScanner {
         let github_pat_regex =
             Regex::new(r"\bghp_[a-zA-Z0-9]{36}\b").expect("Failed to compile GitHub PAT regex");
 
-        let private_key_regex = Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-            .expect("Failed to compile private key regex");
+        let private_key_regex = Regex::new(
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        )
+        .expect("Failed to compile private key regex");
 
         Self {
             email_regex,
@@ -422,6 +424,40 @@ mod tests {
         } else {
             panic!("Expected Verdict::Block");
         }
+    }
+
+    #[test]
+    fn test_complete_private_key_block_redaction() {
+        let scanner = PiiScanner::new();
+
+        let input = "Private key:
+-----BEGIN RSA PRIVATE KEY-----
+FAKE_PRIVATE_KEY_BODY_123456789
+-----END RSA PRIVATE KEY-----
+End of message.";
+
+        let (redacted, findings, _) = scanner.redact(input);
+
+        assert!(!redacted.contains("FAKE_PRIVATE_KEY_BODY_123456789"));
+        assert!(!redacted.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(!redacted.contains("END RSA PRIVATE KEY"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, ViolationCategory::SecretLeak);
+    }
+
+    #[test]
+    fn test_incomplete_private_key_block_redaction() {
+        let scanner = PiiScanner::new();
+
+        let input = "-----BEGIN PRIVATE KEY-----
+FAKE_INCOMPLETE_PRIVATE_KEY_BODY_987654321";
+
+        let (redacted, findings, _) = scanner.redact(input);
+
+        assert!(!redacted.contains("FAKE_INCOMPLETE_PRIVATE_KEY_BODY_987654321"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+        assert_eq!(findings.len(), 1);
     }
 
     #[test]

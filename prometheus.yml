@@ -9,4 +9,4 @@ scrape_configs:
         type: Bearer
         credentials_file: /etc/prometheus/auth_token
       static_configs:
-        - targets: ["rustguard:8080"]
+        - targets: ["host.docker.internal:8080"]
