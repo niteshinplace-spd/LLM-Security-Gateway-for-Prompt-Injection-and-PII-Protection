@@ -74,10 +74,10 @@ impl IntoResponse for GatewayError {
                 reason,
                 Some(category),
             ),
-            GatewayError::Internal(msg) => (
+            GatewayError::Internal(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_gateway_error".to_string(),
-                msg,
+                "An internal server error occurred.".to_string(),
                 None,
             ),
         };
@@ -135,6 +135,24 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
 
         assert!(body.contains("Upstream service is unavailable."));
+        assert!(!body.contains("sensitive-internal-hostname.example.com"));
+    }
+
+    #[tokio::test]
+    async fn test_internal_error_hides_sensitive_details() {
+        let error = GatewayError::Internal("sensitive-internal-hostname.example.com".to_string());
+
+        let response = error.into_response();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("An internal server error occurred."));
         assert!(!body.contains("sensitive-internal-hostname.example.com"));
     }
 }

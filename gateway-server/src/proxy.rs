@@ -936,17 +936,15 @@ async fn chat_completions_handler(
             audit.block_reason = Some(upstream_request_audit_reason(err.is_timeout()).to_string());
             audit.emit();
             if err.is_timeout() {
-                warn!(error = %err, request_id = %request_id, "Upstream request timed out");
-                return Err(GatewayError::UpstreamTimeout(format!(
-                    "Upstream LLM at '{}' timed out after {}s",
-                    upstream_url, state.config.server.timeout_seconds
-                )));
+                warn!(request_id = %request_id, "Upstream request timed out");
+                return Err(GatewayError::UpstreamTimeout(
+                    "Upstream request timed out".to_string(),
+                ));
             } else {
-                error!(error = %err, request_id = %request_id, "Upstream connection failure");
-                return Err(GatewayError::UpstreamConnectionFailed(format!(
-                    "Failed to connect to upstream LLM at '{}': {}",
-                    upstream_url, err
-                )));
+                error!(request_id = %request_id, "Upstream connection failure");
+                return Err(GatewayError::UpstreamConnectionFailed(
+                    "Upstream connection failed".to_string(),
+                ));
             }
         }
     };
@@ -1004,10 +1002,9 @@ async fn chat_completions_handler(
         return Ok((status, response_headers, Body::from_stream(stream)).into_response());
     }
 
-    let mut body_bytes = upstream_res.bytes().await.map_err(|err| {
-        GatewayError::UpstreamConnectionFailed(format!("Failed to read upstream body: {}", err))
+    let mut body_bytes = upstream_res.bytes().await.map_err(|_| {
+        GatewayError::UpstreamConnectionFailed("Failed to read upstream response body".to_string())
     })?;
-
     // 7. Outbound Security Inspection (PII & Secret Redaction)
     if status.is_success() && content_type.contains("application/json") {
         if let Ok(mut json_body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
@@ -1172,29 +1169,25 @@ async fn simple_chat_handler(
         Ok(res) => res,
         Err(err) => {
             if err.is_timeout() {
-                return Err(GatewayError::UpstreamTimeout(format!(
-                    "Upstream LLM timed out after {}s",
-                    state.config.server.timeout_seconds
-                )));
+                return Err(GatewayError::UpstreamTimeout(
+                    "Upstream request timed out".to_string(),
+                ));
             } else {
-                return Err(GatewayError::UpstreamConnectionFailed(format!(
-                    "Failed to reach upstream LLM: {}",
-                    err
-                )));
+                return Err(GatewayError::UpstreamConnectionFailed(
+                    "Upstream connection failed".to_string(),
+                ));
             }
         }
     };
 
     if !upstream_res.status().is_success() {
-        let err_text = upstream_res.text().await.unwrap_or_default();
-        return Err(GatewayError::UpstreamConnectionFailed(format!(
-            "Upstream returned error: {}",
-            err_text
-        )));
+        return Err(GatewayError::UpstreamConnectionFailed(
+            "Upstream returned an unsuccessful response".to_string(),
+        ));
     }
 
-    let json_val: serde_json::Value = upstream_res.json().await.map_err(|e| {
-        GatewayError::Internal(format!("Failed to parse upstream response JSON: {}", e))
+    let json_val: serde_json::Value = upstream_res.json().await.map_err(|_| {
+        GatewayError::UpstreamConnectionFailed("Invalid upstream response format".to_string())
     })?;
 
     // Extract message content from standard choices[0].message.content
