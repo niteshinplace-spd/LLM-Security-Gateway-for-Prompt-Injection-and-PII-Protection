@@ -573,13 +573,20 @@ where
                             // Redact PII before sending the response.
                             match redact_sse_pii(&body, &pii_scanner) {
                                 Ok((redacted_body, findings_count)) => {
+                                    if findings_count > 0 {
+                                        if let Some(metrics) = metrics.as_ref() {
+                                            for _ in 0..findings_count {
+                                                metrics.inc_pii_redaction();
+                                            }
+                                        }
+                                    }
+
                                     if let Some(mut record) = audit.take() {
                                         record.pii_redacted = findings_count > 0;
                                         record.pii_findings_count = findings_count;
                                         record.outcome = RequestOutcome::Allowed;
                                         record.emit();
                                     }
-
                                     terminated = true;
 
                                     return std::task::Poll::Ready(Some(Ok(Bytes::from(
@@ -1342,6 +1349,53 @@ mod outbound_pii_tests {
 
         assert!(!output.contains("legacy-leak@example.com"));
         assert!(!redactions.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod streaming_pii_metrics_tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn test_streaming_pii_redaction_increments_metric() {
+        let metrics = Arc::new(GatewayMetrics::new());
+        let scanner = Arc::new(PiiScanner::new());
+
+        let event = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "content": "Contact user@example.com"
+                }
+            }]
+        });
+
+        let input = format!("data: {}\n\n", event);
+
+        let upstream =
+            futures_util::stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from(input))]);
+
+        let audit = AuditRecord::new("test-request".to_string(), "test".to_string());
+
+        let mut stream =
+            create_secure_sse_stream_tracked(upstream, metrics.clone(), scanner, audit);
+
+        let mut output = Vec::new();
+
+        while let Some(chunk) = stream.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(!output.contains("user@example.com"));
+        assert!(
+            metrics
+                .pii_redactions_total
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0,
+            "Streaming PII redaction should increment the Prometheus counter"
+        );
     }
 }
 
