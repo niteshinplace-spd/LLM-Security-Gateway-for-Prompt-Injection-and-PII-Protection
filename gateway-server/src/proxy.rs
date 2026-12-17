@@ -819,29 +819,121 @@ async fn chat_completions_handler(
     // 3. Inbound Security Inspection (Sub-Millisecond Guardrails)
     if let Some(messages) = payload.get_mut("messages").and_then(|m| m.as_array_mut()) {
         for msg in messages {
-            if let Some(content) = msg
-                .get("content")
-                .and_then(|c| c.as_str())
-                .map(str::to_owned)
-            {
-                let (redacted_content, findings, elapsed_us) = state.pii_scanner.redact(&content);
+            let mut text_segments = Vec::new();
 
-                if !findings.is_empty() {
-                    state.metrics.inc_inbound_pii_redaction();
-                    audit.pii_redacted = true;
-                    audit.pii_findings_count += findings.len();
+            if let Some(content) = msg.get_mut("content") {
+                match content {
+                    serde_json::Value::String(text) => {
+                        text_segments.push(text.clone());
 
-                    warn!(
-                        findings_count = findings.len(),
-                        latency_us = elapsed_us,
-                        request_id = %request_id,
-                        "Inbound PII detected and redacted"
-                    );
-                    msg["content"] = serde_json::Value::String(redacted_content.clone());
+                        let (redacted, findings, elapsed_us) = state.pii_scanner.redact(text);
+
+                        if !findings.is_empty() {
+                            state.metrics.inc_inbound_pii_redaction();
+                            audit.pii_redacted = true;
+                            audit.pii_findings_count += findings.len();
+
+                            warn!(
+                                findings_count = findings.len(),
+                                latency_us = elapsed_us,
+                                request_id = %request_id,
+                                "Inbound PII detected and redacted"
+                            );
+
+                            *text = redacted;
+                        }
+                    }
+
+                    serde_json::Value::Array(parts) => {
+                        let mut indexed_text_parts = Vec::new();
+
+                        for (index, part) in parts.iter().enumerate() {
+                            let is_text = part
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .map(|kind| matches!(kind, "text" | "input_text"))
+                                .unwrap_or(false);
+
+                            if !is_text {
+                                continue;
+                            }
+
+                            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                indexed_text_parts.push((index, text.to_string()));
+                            }
+                        }
+
+                        let combined_text: String = indexed_text_parts
+                            .iter()
+                            .map(|(_, text)| text.as_str())
+                            .collect();
+
+                        if !combined_text.is_empty() {
+                            text_segments.push(combined_text.clone());
+
+                            let scan_started = Instant::now();
+                            let matches = state.pii_scanner.find_matches(&combined_text);
+                            let elapsed_us = scan_started.elapsed().as_micros() as u64;
+
+                            if !matches.is_empty() {
+                                state.metrics.inc_inbound_pii_redaction();
+                                audit.pii_redacted = true;
+                                audit.pii_findings_count += matches.len();
+
+                                warn!(
+                                    findings_count = matches.len(),
+                                    latency_us = elapsed_us,
+                                    request_id = %request_id,
+                                    "Inbound PII detected and redacted"
+                                );
+
+                                let mut global_offset = 0;
+
+                                for (part_index, original_text) in indexed_text_parts {
+                                    let part_start = global_offset;
+                                    let part_end = part_start + original_text.len();
+                                    let mut local_offset = 0;
+                                    let mut redacted_text = String::new();
+
+                                    for matched in &matches {
+                                        if matched.end <= part_start || matched.start >= part_end {
+                                            continue;
+                                        }
+
+                                        if matched.start >= part_start {
+                                            let local_start = matched.start - part_start;
+
+                                            redacted_text.push_str(
+                                                &original_text[local_offset..local_start],
+                                            );
+
+                                            redacted_text.push_str(matched.kind.mask());
+                                        }
+
+                                        local_offset = matched.end.min(part_end) - part_start;
+                                    }
+
+                                    redacted_text.push_str(&original_text[local_offset..]);
+
+                                    parts[part_index]["text"] =
+                                        serde_json::Value::String(redacted_text);
+
+                                    global_offset = part_end;
+                                }
+                            }
+                        }
+                    }
+
+                    _ => {}
                 }
+            }
 
-                let report = state.injection_scanner.scan(&content);
+            let combined_text = text_segments.join("\n");
+
+            if !combined_text.is_empty() {
+                let report = state.injection_scanner.scan(&combined_text);
                 audit.scan_latency_us += report.latency_micros;
+
                 if let gateway_core::Verdict::Block { reason, category } = report.verdict {
                     warn!(
                         reason = %reason,
@@ -850,11 +942,13 @@ async fn chat_completions_handler(
                         request_id = %request_id,
                         "Inbound prompt injection blocked"
                     );
+
                     state.metrics.inc_injection_block();
                     audit.injection_detected = true;
                     audit.outcome = RequestOutcome::BlockedSecurity;
                     audit.block_reason = Some(reason.clone());
                     audit.emit();
+
                     return Err(GatewayError::SecurityBlocked {
                         reason,
                         category: format!("{:?}", category),
