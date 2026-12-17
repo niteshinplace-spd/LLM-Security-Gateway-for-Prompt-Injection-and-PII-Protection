@@ -68,10 +68,10 @@ impl IntoResponse for GatewayError {
                 "Upstream service is unavailable.".to_string(),
                 None,
             ),
-            GatewayError::SecurityBlocked { reason, category } => (
+            GatewayError::SecurityBlocked { category, .. } => (
                 StatusCode::FORBIDDEN,
                 "security_violation".to_string(),
-                reason,
+                "Request blocked by security policy.".to_string(),
                 Some(category),
             ),
             GatewayError::Internal(_) => (
@@ -154,5 +154,27 @@ mod tests {
 
         assert!(body.contains("An internal server error occurred."));
         assert!(!body.contains("sensitive-internal-hostname.example.com"));
+    }
+
+    #[tokio::test]
+    async fn test_security_block_hides_internal_reason() {
+        let error = GatewayError::SecurityBlocked {
+            reason: "Blocked request to sensitive.internal.server".to_string(),
+            category: "NetworkAccess".to_string(),
+        };
+
+        let response = error.into_response();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("Request blocked by security policy."));
+        assert!(body.contains("NetworkAccess"));
+        assert!(!body.contains("sensitive.internal.server"));
     }
 }

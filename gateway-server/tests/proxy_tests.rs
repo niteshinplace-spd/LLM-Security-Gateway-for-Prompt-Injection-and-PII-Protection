@@ -134,10 +134,10 @@ async fn test_injection_blocked_on_chat_completions() {
 
     assert_eq!(json["error"]["type"], "security_violation");
     assert_eq!(json["error"]["code"], 403);
-    assert!(json["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("prompt injection"));
+    assert_eq!(
+        json["error"]["message"].as_str().unwrap(),
+        "Request blocked by security policy."
+    );
 }
 
 #[tokio::test]
