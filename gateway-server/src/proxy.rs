@@ -551,7 +551,7 @@ where
 
                     if let Some(mut record) = audit.take() {
                         record.outcome = RequestOutcome::UpstreamError;
-                        record.block_reason = Some(err.to_string());
+                        record.block_reason = Some(UPSTREAM_STREAM_AUDIT_REASON.to_string());
                         record.emit();
                     }
 
@@ -933,7 +933,7 @@ async fn chat_completions_handler(
             let elapsed = upstream_start.elapsed();
             audit.upstream_latency_us = elapsed.as_micros() as u64;
             audit.outcome = RequestOutcome::UpstreamError;
-            audit.block_reason = Some(err.to_string());
+            audit.block_reason = Some(upstream_request_audit_reason(err.is_timeout()).to_string());
             audit.emit();
             if err.is_timeout() {
                 warn!(error = %err, request_id = %request_id, "Upstream request timed out");
@@ -1352,6 +1352,16 @@ mod outbound_pii_tests {
     }
 }
 
+const UPSTREAM_STREAM_AUDIT_REASON: &str = "Upstream stream failed";
+
+fn upstream_request_audit_reason(is_timeout: bool) -> &'static str {
+    if is_timeout {
+        "Upstream request timed out"
+    } else {
+        "Upstream connection failed"
+    }
+}
+
 #[cfg(test)]
 mod streaming_pii_metrics_tests {
     use super::*;
@@ -1395,6 +1405,21 @@ mod streaming_pii_metrics_tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 > 0,
             "Streaming PII redaction should increment the Prometheus counter"
+        );
+    }
+
+    #[test]
+    fn test_upstream_audit_reasons_are_sanitized() {
+        assert_eq!(UPSTREAM_STREAM_AUDIT_REASON, "Upstream stream failed");
+
+        assert_eq!(
+            upstream_request_audit_reason(true),
+            "Upstream request timed out"
+        );
+
+        assert_eq!(
+            upstream_request_audit_reason(false),
+            "Upstream connection failed"
         );
     }
 }
