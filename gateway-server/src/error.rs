@@ -56,16 +56,16 @@ impl IntoResponse for GatewayError {
                 "Too many requests. Please try again later.".to_string(),
                 None,
             ),
-            GatewayError::UpstreamTimeout(msg) => (
+            GatewayError::UpstreamTimeout(_) => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "gateway_timeout".to_string(),
-                msg,
+                "Upstream service timed out.".to_string(),
                 None,
             ),
-            GatewayError::UpstreamConnectionFailed(msg) => (
+            GatewayError::UpstreamConnectionFailed(_) => (
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway".to_string(),
-                msg,
+                "Upstream service is unavailable.".to_string(),
                 None,
             ),
             GatewayError::SecurityBlocked { reason, category } => (
@@ -92,5 +92,49 @@ impl IntoResponse for GatewayError {
         };
 
         (status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_upstream_timeout_hides_internal_details() {
+        let error =
+            GatewayError::UpstreamTimeout("sensitive-internal-hostname.example.com".to_string());
+
+        let response = error.into_response();
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("Upstream service timed out."));
+        assert!(!body.contains("sensitive-internal-hostname.example.com"));
+    }
+
+    #[tokio::test]
+    async fn test_upstream_connection_failure_hides_internal_details() {
+        let error = GatewayError::UpstreamConnectionFailed(
+            "sensitive-internal-hostname.example.com".to_string(),
+        );
+
+        let response = error.into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(body.contains("Upstream service is unavailable."));
+        assert!(!body.contains("sensitive-internal-hostname.example.com"));
     }
 }
