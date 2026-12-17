@@ -498,7 +498,7 @@ fn create_secure_sse_stream_internal<S, E>(
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
-    E: std::fmt::Display + Send + 'static,
+    E: Send + 'static,
 {
     use futures_util::StreamExt;
 
@@ -545,7 +545,7 @@ where
                     buffered.extend_from_slice(&bytes);
                 }
 
-                std::task::Poll::Ready(Some(Err(err))) => {
+                std::task::Poll::Ready(Some(Err(_))) => {
                     // Never send a partially received response.
                     buffered.clear();
 
@@ -559,7 +559,7 @@ where
 
                     return std::task::Poll::Ready(Some(Err(std::io::Error::new(
                         std::io::ErrorKind::Other,
-                        err.to_string(),
+                        "Upstream stream failed",
                     ))));
                 }
 
@@ -1359,6 +1359,29 @@ fn upstream_request_audit_reason(is_timeout: bool) -> &'static str {
 mod streaming_pii_metrics_tests {
     use super::*;
     use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn test_streaming_error_hides_upstream_details() {
+        let metrics = Arc::new(GatewayMetrics::new());
+        let scanner = Arc::new(PiiScanner::new());
+
+        let upstream = futures_util::stream::iter(vec![Err::<Bytes, std::io::Error>(
+            std::io::Error::new(std::io::ErrorKind::Other, "sensitive.internal.server"),
+        )]);
+
+        let audit = AuditRecord::new("test-request".to_string(), "test".to_string());
+
+        let mut stream = create_secure_sse_stream_tracked(upstream, metrics, scanner, audit);
+
+        let error = stream
+            .next()
+            .await
+            .expect("Stream should return an error")
+            .expect_err("Upstream failure should not be passed through");
+
+        assert_eq!(error.to_string(), "Upstream stream failed");
+        assert!(!error.to_string().contains("sensitive.internal.server"));
+    }
 
     #[tokio::test]
     async fn test_streaming_pii_redaction_increments_metric() {
