@@ -974,3 +974,55 @@ async fn test_chat_completions_redacts_email_split_across_array_parts() {
         &["🙂 Contact [REDACTED_EMAIL]".to_string(), "".to_string()]
     );
 }
+
+#[tokio::test]
+async fn test_oversized_upstream_response_is_rejected() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            let oversized_body = vec![b'a'; 1024 * 1024 + 1];
+
+            let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                axum::body::Bytes::from(oversized_body),
+            )]);
+
+            axum::response::Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.upstream.base_url = format!("http://{}", address);
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let payload = serde_json::json!({
+        "model": "llama3.2:3b",
+        "messages": [{
+            "role": "user",
+            "content": "Hello"
+        }]
+    });
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}

@@ -328,6 +328,7 @@ async fn metrics_handler(State(state): State<AppState>, headers: HeaderMap) -> i
 /// Blocks the response if a security violation or size limit is detected.
 
 const MAX_SECURE_STREAM_BYTES: usize = 1024 * 1024; // 1 MB
+const MAX_NON_STREAM_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MB
 /// Redact PII across complete SSE text fields, including text split between events.
 fn redact_sse_pii(body: &[u8], pii_scanner: &PiiScanner) -> Result<(Vec<u8>, usize), String> {
     let text = String::from_utf8_lossy(body);
@@ -1096,9 +1097,31 @@ async fn chat_completions_handler(
         return Ok((status, response_headers, Body::from_stream(stream)).into_response());
     }
 
-    let mut body_bytes = upstream_res.bytes().await.map_err(|_| {
+    let mut upstream_res = upstream_res;
+
+    if let Some(content_length) = upstream_res.content_length() {
+        if content_length > MAX_NON_STREAM_RESPONSE_BYTES as u64 {
+            return Err(GatewayError::UpstreamConnectionFailed(
+                "Upstream response exceeded the maximum allowed size".to_string(),
+            ));
+        }
+    }
+
+    let mut body_buffer = Vec::new();
+
+    while let Some(chunk) = upstream_res.chunk().await.map_err(|_| {
         GatewayError::UpstreamConnectionFailed("Failed to read upstream response body".to_string())
-    })?;
+    })? {
+        if chunk.len() > MAX_NON_STREAM_RESPONSE_BYTES.saturating_sub(body_buffer.len()) {
+            return Err(GatewayError::UpstreamConnectionFailed(
+                "Upstream response exceeded the maximum allowed size".to_string(),
+            ));
+        }
+
+        body_buffer.extend_from_slice(&chunk);
+    }
+
+    let mut body_bytes = Bytes::from(body_buffer);
     // 7. Outbound Security Inspection (PII & Secret Redaction)
     if status.is_success() && content_type.contains("application/json") {
         if let Ok(mut json_body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
