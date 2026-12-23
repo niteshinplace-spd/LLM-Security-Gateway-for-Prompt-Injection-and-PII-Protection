@@ -230,7 +230,7 @@ Configuration uses a 3-tier precedence model: **Environment Variables** > **`con
 | `UPSTREAM_BASE_URL` | `upstream.base_url` | Upstream LLM base URL | `http://127.0.0.1:11434`| `UPSTREAM_BASE_URL=https://api.openai.com` |
 | `UPSTREAM_API_KEY` | `upstream.api_key` | Upstream Authorization Bearer key | (none) | `UPSTREAM_API_KEY=sk-...` |
 | `DEFAULT_MODEL` | `upstream.default_model`| Fallback LLM model name | `llama3.2:3b` | `DEFAULT_MODEL=gpt-4o-mini` |
-| `REQUIRE_AUTH` | `security.require_auth`| Enforce client Bearer token | `false` | `REQUIRE_AUTH=true` |
+| `REQUIRE_AUTH` | `security.require_auth`| Enforce client Bearer token | `true` | `REQUIRE_AUTH=true` |
 | `AUTH_TOKEN` | `security.auth_token` | Token required when auth is enabled| (none) | `AUTH_TOKEN=secret-token` |
 | `GOVERNANCE_DEFAULT_DENY`| `governance.default_deny`| Block non-allowlisted target URLs | `false` | `GOVERNANCE_DEFAULT_DENY=true` |
 | `GOVERNANCE_ALLOWLIST` | `governance.allowlist` | Allowed upstream target URLs | empty | `GOVERNANCE_ALLOWLIST=http://127.0.0.1:11434` |

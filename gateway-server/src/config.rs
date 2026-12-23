@@ -69,6 +69,7 @@ pub struct SecurityConfig {
     pub require_auth: bool,
     pub auth_token: Option<String>,
     pub allowed_tools: Vec<String>,
+    pub allow_docker_host_gateway: bool,
 }
 
 impl Default for SecurityConfig {
@@ -77,9 +78,10 @@ impl Default for SecurityConfig {
             allow_localhost: true,
             block_cloud_metadata: true,
             block_secrets: true,
-            require_auth: false,
+            require_auth: true,
             auth_token: None,
             allowed_tools: Vec::new(),
+            allow_docker_host_gateway: false,
         }
     }
 }
@@ -87,6 +89,20 @@ impl Default for SecurityConfig {
 impl SecurityConfig {
     /// Enforces authentication when `require_auth` is true.
     /// Returns Ok(()) if authentication succeeds, otherwise a `GatewayError::SecurityBlocked`.
+    /// Ensures authentication has a non-empty token when enabled.
+    pub fn validate_auth_config(&self) -> Result<(), ConfigError> {
+        if self.require_auth
+            && self
+                .auth_token
+                .as_deref()
+                .is_none_or(|token| token.trim().is_empty())
+        {
+            return Err(ConfigError::InvalidAuthConfig);
+        }
+
+        Ok(())
+    }
+
     pub fn enforce_auth(&self, headers: &HeaderMap) -> Result<(), GatewayError> {
         if !self.require_auth {
             return Ok(());
@@ -196,6 +212,9 @@ pub enum ConfigError {
     InvalidUrl(#[from] url::ParseError),
     #[error("SSRF validation failed: {0}")]
     SsrfBlocked(String),
+
+    #[error("Authentication is enabled but AUTH_TOKEN is missing or empty")]
+    InvalidAuthConfig,
 }
 
 impl AppConfig {
@@ -242,6 +261,12 @@ impl AppConfig {
         if let Ok(block_meta) = env::var("BLOCK_CLOUD_METADATA") {
             if let Ok(b) = block_meta.parse::<bool>() {
                 config.security.block_cloud_metadata = b;
+            }
+        }
+
+        if let Ok(allow_docker_gateway) = env::var("ALLOW_DOCKER_HOST_GATEWAY") {
+            if let Ok(b) = allow_docker_gateway.parse::<bool>() {
+                config.security.allow_docker_host_gateway = b;
             }
         }
 
@@ -307,6 +332,9 @@ impl AppConfig {
         if let Ok(model) = env::var("RAG_EMBEDDING_MODEL") {
             config.rag.embedding_model = model;
         }
+
+        // Validate authentication before accepting the configuration.
+        config.security.validate_auth_config()?;
 
         // Validate the upstream URL before accepting the configuration.
         config.validate_upstream_url()?;
@@ -480,6 +508,66 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_auth_required_by_default() {
+        assert!(SecurityConfig::default().require_auth);
+    }
+
+    #[test]
+    fn test_auth_rejects_missing_token() {
+        let config = SecurityConfig {
+            require_auth: true,
+            auth_token: None,
+            ..SecurityConfig::default()
+        };
+
+        assert!(config.validate_auth_config().is_err());
+    }
+
+    #[test]
+    fn test_auth_rejects_empty_token() {
+        let config = SecurityConfig {
+            require_auth: true,
+            auth_token: Some(String::new()),
+            ..SecurityConfig::default()
+        };
+
+        assert!(config.validate_auth_config().is_err());
+    }
+
+    #[test]
+    fn test_auth_rejects_whitespace_token() {
+        let config = SecurityConfig {
+            require_auth: true,
+            auth_token: Some("   ".to_string()),
+            ..SecurityConfig::default()
+        };
+
+        assert!(config.validate_auth_config().is_err());
+    }
+
+    #[test]
+    fn test_auth_accepts_valid_token() {
+        let config = SecurityConfig {
+            require_auth: true,
+            auth_token: Some("test-secret-token".to_string()),
+            ..SecurityConfig::default()
+        };
+
+        assert!(config.validate_auth_config().is_ok());
+    }
+
+    #[test]
+    fn test_auth_disabled_does_not_require_token() {
+        let config = SecurityConfig {
+            require_auth: false,
+            auth_token: None,
+            ..SecurityConfig::default()
+        };
+
+        assert!(config.validate_auth_config().is_ok());
+    }
 
     #[test]
     fn test_valid_localhost_url() {

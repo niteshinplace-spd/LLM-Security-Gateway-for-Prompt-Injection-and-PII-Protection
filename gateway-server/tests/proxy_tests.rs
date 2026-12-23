@@ -10,6 +10,7 @@ use tower::ServiceExt;
 fn setup_test_app() -> axum::Router {
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.security.allowed_tools = vec!["search_web".to_string()];
     let state = AppState::new(config).expect("Failed to initialize AppState");
     create_router(state)
@@ -441,8 +442,8 @@ async fn test_chat_redacts_email_in_upstream_response() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.upstream.base_url = format!("http://{}", address);
-
     let state = AppState::new(config).unwrap();
     let app = create_router(state);
 
@@ -482,6 +483,7 @@ async fn test_chat_completions_redacts_email_in_upstream_response() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.upstream.base_url = format!("http://{}", address);
 
     let state = AppState::new(config).unwrap();
@@ -528,6 +530,7 @@ async fn test_chat_redacts_api_key_in_upstream_response() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.upstream.base_url = format!("http://{}", address);
 
     let state = AppState::new(config).unwrap();
@@ -594,6 +597,7 @@ async fn test_chat_redacts_api_key_in_user_prompt() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.upstream.base_url = format!("http://{}", address);
 
     let state = AppState::new(config).unwrap();
@@ -740,6 +744,7 @@ async fn test_approved_tool_passes_allowlist_check() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.security.allowed_tools = vec!["search_web".to_string()];
     config.upstream.base_url = format!("http://{}", address);
 
@@ -787,6 +792,7 @@ async fn test_approved_tool_passes_allowlist_check() {
 async fn test_empty_allowlist_rejects_tools() {
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.security.allowed_tools = vec![];
 
     let state = AppState::new(config).unwrap();
@@ -865,6 +871,7 @@ async fn test_chat_completions_redacts_email_in_array_content() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.upstream.base_url = format!("http://{}", address);
 
     let state = AppState::new(config).unwrap();
@@ -942,6 +949,7 @@ async fn test_chat_completions_redacts_email_split_across_array_parts() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.upstream.base_url = format!("http://{}", address);
 
     let state = AppState::new(config).unwrap();
@@ -1002,6 +1010,7 @@ async fn test_oversized_upstream_response_is_rejected() {
 
     let mut config = AppConfig::default();
     config.governance.default_deny = false;
+    config.security.require_auth = false;
     config.upstream.base_url = format!("http://{}", address);
 
     let state = AppState::new(config).unwrap();

@@ -15,7 +15,7 @@ api_key = ""
 allow_localhost = true
 block_cloud_metadata = true
 block_secrets = false
-require_auth = false
+require_auth = true
 
 [governance]
 default_deny = false

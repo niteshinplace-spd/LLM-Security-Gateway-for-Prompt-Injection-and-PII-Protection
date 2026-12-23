@@ -20,6 +20,7 @@ use tower::ServiceExt;
 fn test_state() -> AppState {
     let mut cfg = AppConfig::default();
     cfg.governance.default_deny = false; // allow all for unit tests
+    cfg.security.require_auth = false;
     AppState::new(cfg).expect("AppState::new failed")
 }
 

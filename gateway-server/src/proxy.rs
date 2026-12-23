@@ -26,6 +26,7 @@ use url::{Host, Url};
 fn resolve_and_validate_upstream(
     url: &Url,
     block_cloud_metadata: bool,
+    allow_docker_host_gateway: bool,
 ) -> Result<Vec<SocketAddr>, String> {
     let host = url
         .host_str()
@@ -57,12 +58,18 @@ fn resolve_and_validate_upstream(
         return Err(format!("DNS returned no addresses for '{}'", host));
     }
 
-    validate_resolved_addresses(host, &addresses, block_cloud_metadata)?;
+    validate_resolved_addresses_with_docker_gateway(
+        host,
+        &addresses,
+        block_cloud_metadata,
+        allow_docker_host_gateway,
+    )?;
 
     Ok(addresses)
 }
 
 /// Reject unsafe IP addresses returned by DNS.
+#[cfg(test)]
 fn validate_resolved_addresses(
     host: &str,
     addresses: &[SocketAddr],
@@ -74,6 +81,39 @@ fn validate_resolved_addresses(
         let is_unsafe = match ip {
             IpAddr::V4(ipv4) => is_unsafe_ipv4(ipv4, block_cloud_metadata),
             IpAddr::V6(ipv6) => is_unsafe_ipv6(ipv6, block_cloud_metadata),
+        };
+
+        if ip.is_loopback() || is_unsafe {
+            return Err(format!(
+                "Upstream hostname '{}' resolved to prohibited IP address '{}'",
+                host, ip
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_resolved_addresses_with_docker_gateway(
+    host: &str,
+    addresses: &[SocketAddr],
+    block_cloud_metadata: bool,
+    allow_docker_host_gateway: bool,
+) -> Result<(), String> {
+    for address in addresses {
+        let ip = address.ip();
+
+        let is_docker_gateway_ip = allow_docker_host_gateway
+            && host.eq_ignore_ascii_case("host.docker.internal")
+            && ip == IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 65, 254));
+
+        let is_unsafe = if is_docker_gateway_ip {
+            false
+        } else {
+            match ip {
+                IpAddr::V4(ipv4) => is_unsafe_ipv4(ipv4, block_cloud_metadata),
+                IpAddr::V6(ipv6) => is_unsafe_ipv6(ipv6, block_cloud_metadata),
+            }
         };
 
         if ip.is_loopback() || is_unsafe {
@@ -157,9 +197,12 @@ impl AppState {
 
         // Pin hostname-based upstreams to their validated DNS addresses.
         if matches!(upstream_url.host(), Some(Host::Domain(_))) {
-            let addresses =
-                resolve_and_validate_upstream(&upstream_url, config.security.block_cloud_metadata)
-                    .map_err(std::io::Error::other)?;
+            let addresses = resolve_and_validate_upstream(
+                &upstream_url,
+                config.security.block_cloud_metadata,
+                config.security.allow_docker_host_gateway,
+            )
+            .map_err(std::io::Error::other)?;
 
             client_builder = client_builder.resolve_to_addrs(host, &addresses);
         }
@@ -1684,5 +1727,70 @@ mod dns_validation_tests {
         let addresses = vec![socket_addr("192.88.99.1:80")];
 
         assert!(validate_resolved_addresses("example.com", &addresses, true).is_err());
+    }
+
+    #[test]
+    fn test_docker_gateway_private_ip_allowed_when_enabled() {
+        let addresses = vec![socket_addr("192.168.65.254:11434")];
+
+        assert!(validate_resolved_addresses_with_docker_gateway(
+            "host.docker.internal",
+            &addresses,
+            true,
+            true,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_docker_gateway_private_ip_blocked_when_disabled() {
+        let addresses = vec![socket_addr("192.168.65.254:11434")];
+
+        assert!(validate_resolved_addresses_with_docker_gateway(
+            "host.docker.internal",
+            &addresses,
+            true,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_other_hostname_private_ip_blocked_when_docker_enabled() {
+        let addresses = vec![socket_addr("192.168.65.254:11434")];
+
+        assert!(validate_resolved_addresses_with_docker_gateway(
+            "example.com",
+            &addresses,
+            true,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_other_private_ip_blocked_for_docker_hostname() {
+        let addresses = vec![socket_addr("192.168.1.10:11434")];
+
+        assert!(validate_resolved_addresses_with_docker_gateway(
+            "host.docker.internal",
+            &addresses,
+            true,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_docker_gateway_metadata_ip_still_blocked() {
+        let addresses = vec![socket_addr("169.254.169.254:80")];
+
+        assert!(validate_resolved_addresses_with_docker_gateway(
+            "host.docker.internal",
+            &addresses,
+            true,
+            true,
+        )
+        .is_err());
     }
 }
