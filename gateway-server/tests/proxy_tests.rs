@@ -27,7 +27,17 @@ async fn test_health_endpoint() {
         .unwrap();
 
     let response = app.oneshot(request).await.unwrap();
+
     assert_eq!(response.status(), StatusCode::OK);
+
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+
+    assert!(request_id.starts_with("req-"));
 
     let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
@@ -36,6 +46,27 @@ async fn test_health_endpoint() {
     assert!(json.get("upstream_url").is_none());
     assert!(json.get("default_model").is_none());
     assert!(json.get("version").is_none());
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_invalid_auth() {
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = true;
+    config.security.auth_token = Some("valid-token".to_string());
+
+    let app = create_router(AppState::new(config).unwrap());
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer wrong-token")
+        .body(Body::from(r#"{"model":"llama3.2:1b","messages":[]}"#))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -67,6 +98,33 @@ async fn test_chat_completions_missing_messages() {
 }
 
 #[tokio::test]
+async fn test_client_request_id_is_not_trusted() {
+    let app = setup_test_app();
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-request-id", "client-chosen-id")
+        .body(Body::from(r#"{"model":"llama3.2:1b"}"#))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .expect("Response should contain a request ID")
+        .to_str()
+        .unwrap();
+
+    assert_ne!(request_id, "client-chosen-id");
+    assert!(request_id.starts_with("req-"));
+}
+
+#[tokio::test]
 async fn test_simple_chat_empty_prompt() {
     let app = setup_test_app();
 
@@ -89,6 +147,23 @@ async fn test_simple_chat_empty_prompt() {
 
     assert_eq!(json["error"]["type"], "invalid_request_error");
     assert!(json["error"]["message"].as_str().unwrap().contains("empty"));
+}
+
+#[tokio::test]
+async fn test_chat_malformed_json_returns_400() {
+    let app = setup_test_app();
+
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{invalid-json"))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response.headers().contains_key("x-request-id"));
 }
 
 #[tokio::test]
@@ -426,6 +501,19 @@ async fn fake_upstream_email() -> axum::Json<serde_json::Value> {
     }))
 }
 
+async fn fake_upstream_with_raw_email() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "id": "chatcmpl-test",
+        "debug_info": "Contact admin@example.com",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Hello, how can I help?"
+            }
+        }]
+    }))
+}
+
 #[tokio::test]
 async fn test_chat_redacts_email_in_upstream_response() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -465,6 +553,44 @@ async fn test_chat_redacts_email_in_upstream_response() {
         json["raw"]["choices"][0]["message"]["content"],
         "Contact [REDACTED_EMAIL] for help."
     );
+}
+
+#[tokio::test]
+async fn test_chat_redacts_email_everywhere_in_raw_response() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(fake_upstream_with_raw_email),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.upstream.base_url = format!("http://{}", address);
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"prompt":"Hello"}"#))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(json["raw"]["debug_info"], "Contact [REDACTED_EMAIL]");
 }
 
 #[tokio::test]
@@ -621,6 +747,73 @@ async fn test_chat_redacts_api_key_in_user_prompt() {
     assert!(
         prompt_sent_upstream.is_empty(),
         "The request containing a secret must not reach the upstream server"
+    );
+}
+
+#[tokio::test]
+async fn test_chat_completions_blocks_secret_when_block_secrets_enabled() {
+    use std::sync::{Arc, Mutex};
+
+    let received_request = Arc::new(Mutex::new(false));
+    let received_request_clone = Arc::clone(&received_request);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |_body: axum::Json<serde_json::Value>| {
+            let received = Arc::clone(&received_request_clone);
+
+            async move {
+                *received.lock().unwrap() = true;
+
+                axum::Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "OK"
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.security.block_secrets = true;
+    config.upstream.base_url = format!("http://{}", address);
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{
+                "model": "llama3.2:1b",
+                "messages": [
+                    {"role": "user", "content": "My key is sk_test_4eGcVq3P4y2lG"}
+                ]
+            }"#,
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    assert!(
+        !*received_request.lock().unwrap(),
+        "A request containing a secret must not reach upstream"
     );
 }
 
@@ -831,6 +1024,132 @@ async fn test_empty_allowlist_rejects_tools() {
 }
 
 #[tokio::test]
+async fn test_legacy_functions_field_is_rejected() {
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.security.allowed_tools = vec![];
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let payload = serde_json::json!({
+        "model": "llama3.2:1b",
+        "messages": [
+            {"role": "user", "content": "Please help me."}
+        ],
+        "functions": [
+            {
+                "name": "dangerous_function",
+                "description": "Unapproved function",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        ]
+    });
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_approved_legacy_function_passes_allowlist_check() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Legacy function approved"
+                    }
+                }]
+            }))
+        }),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.security.allowed_tools = vec!["search_web".to_string()];
+    config.upstream.base_url = format!("http://{}", address);
+
+    let app = create_router(AppState::new(config).unwrap());
+
+    let payload = serde_json::json!({
+        "model": "llama3.2:1b",
+        "messages": [
+            {"role": "user", "content": "Search for Rust documentation."}
+        ],
+        "functions": [{
+            "name": "search_web",
+            "description": "Search the web",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }]
+    });
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_legacy_functions_reject_missing_name() {
+    let app = setup_test_app();
+
+    let payload = serde_json::json!({
+        "model": "llama3.2:1b",
+        "messages": [
+            {"role": "user", "content": "Hello"}
+        ],
+        "functions": [{
+            "description": "Function without a name",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }]
+    });
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn test_chat_completions_redacts_email_in_array_content() {
     use std::sync::{Arc, Mutex};
 
@@ -1034,4 +1353,102 @@ async fn test_oversized_upstream_response_is_rejected() {
     let response = app.oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn test_simple_chat_rejects_oversized_upstream_response() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            let oversized_body = vec![b'a'; 1024 * 1024 + 1];
+
+            let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                axum::body::Bytes::from(oversized_body),
+            )]);
+
+            axum::response::Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.upstream.base_url = format!("http://{}", address);
+
+    let app = create_router(AppState::new(config).unwrap());
+
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"prompt":"Hello"}"#))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn test_chat_completions_blocks_secret_in_array_content() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "OK"
+                    }
+                }]
+            }))
+        }),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.security.block_secrets = true;
+    config.upstream.base_url = format!("http://{}", address);
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{
+                "model": "llama3.2:1b",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "My key is sk_test_4eGcVq3P4y2lG"}
+                    ]
+                }]
+            }"#,
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

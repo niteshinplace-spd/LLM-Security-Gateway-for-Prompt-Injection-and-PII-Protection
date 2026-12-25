@@ -33,6 +33,26 @@ async fn test_enforce_auth_success() {
 }
 
 #[tokio::test]
+async fn test_enforce_auth_failure_invalid_token() {
+    let mut cfg = AppConfig::default();
+    cfg.security.require_auth = true;
+    cfg.security.auth_token = Some("my-secret-token".to_string());
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        "Bearer wrong-token".parse().unwrap(),
+    );
+
+    let err = cfg.security.enforce_auth(&headers).unwrap_err();
+
+    match err {
+        GatewayError::SecurityBlocked { .. } => {}
+        _ => panic!("expected SecurityBlocked error"),
+    }
+}
+
+#[tokio::test]
 async fn test_enforce_auth_failure_missing_header() {
     let mut cfg = AppConfig::default();
     cfg.security.require_auth = true;
