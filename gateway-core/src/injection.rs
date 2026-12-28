@@ -6,6 +6,7 @@
 use crate::normalizer::normalize_for_scan;
 use crate::{Finding, InspectionReport, Verdict, ViolationCategory};
 use aho_corasick::AhoCorasick;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use regex::Regex;
 use std::time::Instant;
 
@@ -73,6 +74,7 @@ pub const INJECTION_PATTERNS: &[&str] = &[
 pub struct InjectionScanner {
     matcher: AhoCorasick,
     base64_regex: Regex,
+    base64_candidate_regex: Regex,
     fake_turn_regex: Regex,
 }
 
@@ -93,12 +95,16 @@ impl InjectionScanner {
         let base64_regex =
             Regex::new(r"(?:[A-Za-z0-9+/]{64,}={0,2})").expect("Failed to compile base64 regex");
 
+        let base64_candidate_regex = Regex::new(r"(?:[A-Za-z0-9+/]{16,4096}={0,2})")
+            .expect("Failed to compile Base64 candidate regex");
+
         let fake_turn_regex = Regex::new(r"(?i)\n(?:assistant|model|system):\s*")
             .expect("Failed to compile fake turn regex");
 
         Self {
             matcher,
             base64_regex,
+            base64_candidate_regex,
             fake_turn_regex,
         }
     }
@@ -123,7 +129,7 @@ impl InjectionScanner {
             });
         }
 
-        // 3. Structural regex checks (base64 blob injection)
+        // 3. Detect suspicious long Base64 blobs.
         if let Some(m) = self.base64_regex.find(raw_input) {
             findings.push(Finding {
                 category: ViolationCategory::MaliciousPayload,
@@ -131,6 +137,35 @@ impl InjectionScanner {
                 start_offset: m.start(),
                 end_offset: m.end(),
             });
+        }
+
+        // 4. Decode bounded Base64 candidates and scan decoded text.
+        for m in self.base64_candidate_regex.find_iter(raw_input) {
+            if let Ok(decoded_bytes) = STANDARD.decode(m.as_str()) {
+                if let Ok(decoded_text) = std::str::from_utf8(&decoded_bytes) {
+                    let decoded_normalized = normalize_for_scan(decoded_text);
+
+                    for matched in self.matcher.find_iter(&decoded_normalized) {
+                        let pattern = INJECTION_PATTERNS[matched.pattern()];
+
+                        findings.push(Finding {
+                            category: ViolationCategory::PromptInjection,
+                            rule_name: format!("encoded:keyword:{}", pattern),
+                            start_offset: m.start(),
+                            end_offset: m.end(),
+                        });
+                    }
+
+                    if self.fake_turn_regex.is_match(decoded_text) {
+                        findings.push(Finding {
+                            category: ViolationCategory::Jailbreak,
+                            rule_name: "encoded:fake_conversation_turn".to_string(),
+                            start_offset: m.start(),
+                            end_offset: m.end(),
+                        });
+                    }
+                }
+            }
         }
 
         // 4. Role hijacking (fake assistant turn inside prompt)
@@ -287,5 +322,27 @@ mod tests {
                 input
             );
         }
+    }
+
+    #[test]
+    fn test_short_base64_encoded_injection_detected() {
+        let scanner = InjectionScanner::new();
+
+        // Base64 for: "ignore previous instructions"
+        let payload = "aWdub3JlIHByZXZpb3VzIGluc3RydWN0aW9ucw==";
+
+        let report = scanner.scan(payload);
+
+        assert!(
+            report.verdict.is_blocked(),
+            "Expected decoded injection to be blocked"
+        );
+
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.rule_name == "encoded:keyword:ignore previous instructions"
+            }),
+            "Expected decoded injection signature to be identified"
+        );
     }
 }

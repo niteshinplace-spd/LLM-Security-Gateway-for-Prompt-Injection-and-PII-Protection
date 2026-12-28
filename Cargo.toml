@@ -35,6 +35,7 @@ uuid = { version = "1", features = ["v4"] }
 aho-corasick = "1.1"
 regex = "1.10"
 unicode-normalization = "0.1"
+base64 = "0.22"
 
 # Error Handling & Telemetry
 thiserror = "1.0"
