@@ -89,7 +89,8 @@ impl PiiScanner {
             Regex::new(r"\bAKIA[0-9A-Z]{16}\b").expect("Failed to compile AWS key regex");
 
         let github_pat_regex =
-            Regex::new(r"\bghp_[a-zA-Z0-9]{36}\b").expect("Failed to compile GitHub PAT regex");
+            Regex::new(r"\b(?:ghp_[a-zA-Z0-9]{36}|github_pat_[a-zA-Z0-9_]{22,255})\b")
+                .expect("Failed to compile GitHub PAT regex");
 
         let private_key_regex = Regex::new(
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
@@ -410,6 +411,20 @@ mod tests {
 
         assert_eq!(redacted_short, "Short key: [REDACTED_API_KEY]");
         assert_eq!(findings_short.len(), 1);
+    }
+
+    #[test]
+    fn test_github_fine_grained_token_redaction() {
+        let scanner = PiiScanner::new();
+
+        let token = "github_pat_1234567890abcdefghijklmnopqrstuv";
+        let input = format!("GitHub token: {}", token);
+
+        let (redacted, findings, _) = scanner.redact(&input);
+
+        assert_eq!(redacted, "GitHub token: [REDACTED_API_KEY]");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, ViolationCategory::SecretLeak);
     }
 
     #[test]
