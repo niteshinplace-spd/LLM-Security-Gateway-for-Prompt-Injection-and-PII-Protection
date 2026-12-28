@@ -261,16 +261,10 @@ impl AppState {
         let client = client_builder.build()?;
 
         let rag_engine = if config.rag.enabled {
-            match RagEngine::load(&config.rag) {
-                Ok(engine) => {
-                    info!("RAG engine initialised successfully");
-                    Some(Arc::new(engine))
-                }
-                Err(e) => {
-                    warn!("Failed to initialise RAG engine: {}", e);
-                    None
-                }
-            }
+            let engine = RagEngine::load(&config.rag).map_err(std::io::Error::other)?;
+
+            info!("RAG engine initialised successfully");
+            Some(Arc::new(engine))
         } else {
             None
         };
@@ -2298,6 +2292,32 @@ mod rag_context_tests {
         config.security.block_secrets = true;
 
         AppState::new(config).expect("Failed to create test AppState")
+    }
+
+    #[test]
+    fn test_app_state_fails_when_enabled_rag_index_is_incomplete() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("rustguard-rag-startup-{}", uuid::Uuid::new_v4()));
+
+        std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+        let mut config = AppConfig::default();
+        config.security.require_auth = false;
+        config.rag.enabled = true;
+        config.rag.index_path = temp_dir.join("test_index");
+
+        // Simulate an orphaned document map with no HNSW index files.
+        let docs_path = config.rag.index_path.with_extension("json");
+        std::fs::write(&docs_path, "{}").expect("write orphaned document map");
+
+        let result = AppState::new(config);
+
+        assert!(
+            result.is_err(),
+            "AppState should fail when the enabled RAG index is incomplete"
+        );
+
+        std::fs::remove_dir_all(&temp_dir).expect("remove temp directory");
     }
 
     #[test]

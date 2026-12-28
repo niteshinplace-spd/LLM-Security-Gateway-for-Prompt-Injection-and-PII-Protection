@@ -39,8 +39,8 @@ async fn main() -> Result<()> {
     // Load (or create) the RagEngine – this loads any existing index.
     let mut rag_engine = RagEngine::load(rag_cfg).context("Failed to load/create RagEngine")?;
 
-    // Keep track of the next document ID.
-    let mut next_id = rag_engine.docs.len();
+    // Allocate IDs after the highest existing document ID.
+    let mut next_id = gateway_server::rag::next_document_id(&rag_engine.docs);
 
     // Walk through all *.txt files and ingest them.
     for entry in fs::read_dir(&docs_path)? {
@@ -55,26 +55,38 @@ async fn main() -> Result<()> {
         // Generate embedding for the document.
         let vec = rag_engine.embed(&content);
 
+        // Allocate an ID only when another document needs to be inserted.
+        let doc_id = next_id.context("Document ID space exhausted")?;
+
         // Insert embedding and raw text into the engine.
-        rag_engine.index.insert(&vec, next_id);
-        rag_engine.docs.insert(next_id, content);
-        info!(path = %path.display(), doc_id = next_id, "ingested");
-        next_id += 1;
+        rag_engine.index.insert(&vec, doc_id);
+        rag_engine.docs.insert(doc_id, content);
+        info!(path = %path.display(), doc_id, "ingested");
+
+        next_id = doc_id.checked_add(1);
     }
 
-    // Persist the HNSW index and the document map.
-    rag_engine
+    // Persist only when documents exist.
+    // hnsw_rs cannot reliably reload an empty persisted index.
+    if rag_engine.docs.is_empty() {
+        info!("No documents available; skipping empty index persistence");
+        return Ok(());
+    }
+
+    let saved_index_path = rag_engine
         .index
         .save(&rag_cfg.index_path)
         .context("Failed to save HNSW index")?;
-    let docs_json_path = rag_cfg.index_path.with_extension("json");
+
+    let docs_json_path = saved_index_path.with_extension("json");
     let json =
         serde_json::to_string_pretty(&rag_engine.docs).context("Failed to serialize docs map")?;
-    fs::write(&docs_json_path, json).context("Failed to write document map file")?;
 
+    fs::write(&docs_json_path, json).context("Failed to write document map file")?;
     info!(
         "RAG ingestion complete – {} documents indexed",
         rag_engine.docs.len()
     );
+
     Ok(())
 }

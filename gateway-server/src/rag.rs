@@ -34,6 +34,15 @@ impl Default for RagConfig {
     }
 }
 
+/// Return the next available document ID.
+/// Returns None if the ID space is exhausted.
+pub fn next_document_id(docs: &HashMap<usize, String>) -> Option<usize> {
+    match docs.keys().max() {
+        Some(max_id) => max_id.checked_add(1),
+        None => Some(0),
+    }
+}
+
 /// Result of an approximate nearest-neighbour similarity query.
 #[derive(Debug, Clone)]
 pub struct VectorSearchResult {
@@ -75,19 +84,44 @@ impl VectorIndex {
             .collect()
     }
 
-    /// Persist the HNSW index to disk at the given path.
-    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// Return the number of vectors stored in the index.
+    pub fn len(&self) -> usize {
+        self.hnsw.get_nb_point()
+    }
+
+    /// Return all external document IDs stored in the index.
+    pub fn document_ids(&self) -> std::collections::HashSet<usize> {
+        let point_indexation = self.hnsw.get_point_indexation();
+
+        if point_indexation.get_layer_nb_point(0) == 0 {
+            return std::collections::HashSet::new();
         }
+
+        point_indexation
+            .get_layer_iterator(0)
+            .map(|point| point.get_origin_id())
+            .collect()
+    }
+
+    /// Persist the HNSW index to disk at the given path.
+    pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<PathBuf> {
+        let path = path.as_ref();
+
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        std::fs::create_dir_all(parent_dir)?;
+
         let file_stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("rag_index");
-        let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        self.hnsw.file_dump(parent_dir, file_stem)?;
-        Ok(())
+
+        let saved_basename = self.hnsw.file_dump(parent_dir, file_stem)?;
+
+        Ok(parent_dir.join(saved_basename))
     }
 
     /// Load a persisted HNSW index from disk.
@@ -98,7 +132,11 @@ impl VectorIndex {
             .and_then(|s| s.to_str())
             .unwrap_or("rag_index");
         let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let reloader = Box::leak(Box::new(HnswIo::new(parent_dir, file_stem)));
+        let reloader = Box::leak(Box::new(HnswIo::new_with_options(
+            parent_dir,
+            file_stem,
+            ReloadOptions::new(false),
+        )));
         let hnsw: Hnsw<'static, f32, DistCosine> = reloader.load_hnsw_with_dist(DistCosine {})?;
         Ok(Self { hnsw, dim })
     }
@@ -140,22 +178,63 @@ pub struct RagEngine {
 impl RagEngine {
     /// Initialise a new engine, loading an existing index if present.
     pub fn load(config: &RagConfig) -> Result<Self> {
-        // Load or create the HNSW index.
-        let index = if config.index_path.exists() {
-            VectorIndex::load(&config.index_path, config.vector_dim)
-                .unwrap_or_else(|_| VectorIndex::new(config.vector_dim))
-        } else {
-            VectorIndex::new(config.vector_dim)
+        let index_path = &config.index_path;
+
+        let file_stem = index_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid RAG index filename"))?;
+
+        let parent_dir = index_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        let graph_path = parent_dir.join(format!("{file_stem}.hnsw.graph"));
+        let data_path = parent_dir.join(format!("{file_stem}.hnsw.data"));
+        let docs_path = index_path.with_extension("json");
+
+        let graph_exists = graph_path.exists();
+        let data_exists = data_path.exists();
+        let docs_exist = docs_path.exists();
+
+        let index = match (graph_exists, data_exists, docs_exist) {
+            (false, false, false) => VectorIndex::new(config.vector_dim),
+
+            (true, true, true) => VectorIndex::load(index_path, config.vector_dim)?,
+
+            (false, false, true) => {
+                anyhow::bail!("RAG document map exists but HNSW index files are missing");
+            }
+
+            _ => {
+                anyhow::bail!("Incomplete RAG persistence files detected");
+            }
         };
 
-        // Load document map – stored as JSON next to the index.
-        let docs_path = config.index_path.with_extension("json");
-        let docs: HashMap<usize, String> = if docs_path.exists() {
+        let docs = if docs_exist {
             let data = std::fs::read_to_string(&docs_path)?;
             serde_json::from_str(&data)?
         } else {
             HashMap::new()
         };
+
+        let index_count = index.len();
+
+        let index_ids = index.document_ids();
+        let document_ids: std::collections::HashSet<usize> = docs.keys().copied().collect();
+
+        if index_ids != document_ids {
+            anyhow::bail!("RAG index/document ID mismatch");
+        }
+
+        if index_count != docs.len() {
+            anyhow::bail!(
+        "RAG index/document map mismatch: index contains {} vectors but document map contains {} documents",
+        index_count,
+        docs.len()
+    );
+        }
 
         Ok(Self {
             index,

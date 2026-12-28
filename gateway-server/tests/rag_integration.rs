@@ -118,6 +118,27 @@ fn test_ingest_pipeline_multiple_documents_unique_ids() {
     }
 }
 
+#[test]
+fn test_ingest_next_id_handles_document_id_gaps() {
+    let mut docs: HashMap<usize, String> = HashMap::new();
+    docs.insert(0, "First document".to_string());
+    docs.insert(2, "Third document".to_string());
+    docs.insert(3, "Fourth document".to_string());
+
+    let next_id = gateway_server::rag::next_document_id(&docs).unwrap();
+
+    assert_eq!(next_id, 4);
+    assert!(!docs.contains_key(&next_id));
+}
+
+#[test]
+fn test_ingest_next_id_handles_usize_max_overflow() {
+    let mut docs: HashMap<usize, String> = HashMap::new();
+    docs.insert(usize::MAX, "Last possible ID".to_string());
+
+    assert_eq!(gateway_server::rag::next_document_id(&docs), None);
+}
+
 /// Simulates the JSON doc-map persistence step from `bin/ingest.rs` and then
 /// reloads it, verifying the round-trip without touching the HNSW index file.
 #[test]
@@ -137,6 +158,111 @@ fn test_ingest_doc_map_json_roundtrip() {
     assert_eq!(restored[&0], "First document");
     assert_eq!(restored[&1], "Second document");
     assert_eq!(restored[&2], "Third document");
+}
+
+#[test]
+fn test_rag_index_and_docs_survive_save_reload() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rustguard-rag-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path: temp_dir.join("test_index"),
+        embedding_model: "integration-test-model".into(),
+    };
+
+    let query = norm_vec(8, 1.0);
+
+    {
+        let mut engine = RagEngine::load(&cfg).expect("initial load failed");
+
+        engine.index.insert(&query, 0);
+        engine.docs.insert(0, "First persisted document".into());
+
+        let second = norm_vec(8, 2.0);
+        engine.index.insert(&second, 1);
+        engine.docs.insert(1, "Second persisted document".into());
+
+        let saved_index_path = engine
+            .index
+            .save(&cfg.index_path)
+            .expect("index save failed");
+
+        let json = serde_json::to_string_pretty(&engine.docs).expect("serialize document map");
+        std::fs::write(saved_index_path.with_extension("json"), json).expect("write document map");
+    }
+
+    let restored = RagEngine::load(&cfg).expect("reload persisted RAG engine failed");
+
+    assert_eq!(restored.docs.len(), 2);
+    assert_eq!(restored.docs[&0], "First persisted document");
+    assert_eq!(restored.docs[&1], "Second persisted document");
+
+    let results = restored.index.search(&query, 2);
+    assert!(
+        results.iter().any(|result| result.id == 0),
+        "Persisted HNSW index should return document ID 0"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup temp directory");
+}
+
+#[test]
+fn test_rag_load_rejects_incomplete_index_files() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rustguard-rag-incomplete-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let index_path = temp_dir.join("test_index");
+    let graph_path = temp_dir.join("test_index.hnsw.graph");
+
+    std::fs::write(&graph_path, b"incomplete index").expect("create incomplete graph file");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path,
+        embedding_model: "integration-test-model".into(),
+    };
+
+    assert!(
+        RagEngine::load(&cfg).is_err(),
+        "Loading an incomplete index must return an error"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup temp directory");
+}
+
+#[test]
+fn test_rag_load_rejects_orphaned_document_map() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rustguard-rag-orphan-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let index_path = temp_dir.join("test_index");
+    let docs_path = index_path.with_extension("json");
+
+    std::fs::write(&docs_path, r#"{"0":"orphaned document"}"#)
+        .expect("create orphaned document map");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path,
+        embedding_model: "integration-test-model".into(),
+    };
+
+    assert!(
+        RagEngine::load(&cfg).is_err(),
+        "An orphaned document map must return an error"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup temp directory");
 }
 
 #[test]
@@ -302,4 +428,77 @@ async fn test_rag_top_k_larger_than_corpus_returns_all_docs() {
         "Cannot return more docs than were inserted"
     );
     assert!(!results.is_empty(), "At least one doc should be returned");
+}
+
+#[test]
+fn test_rag_load_rejects_index_document_count_mismatch() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rustguard-rag-mismatch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path: temp_dir.join("test_index"),
+        embedding_model: "integration-test-model".into(),
+    };
+
+    let engine = RagEngine::load(&cfg).expect("initial load failed");
+    engine.index.insert(&norm_vec(8, 1.0), 0);
+    engine.index.insert(&norm_vec(8, 2.0), 1);
+
+    let saved_path = engine.index.save(&cfg.index_path).expect("save index");
+
+    let mut docs = HashMap::new();
+    docs.insert(0, "First document".to_string());
+    docs.insert(1, "Second document".to_string());
+    docs.insert(2, "Third document".to_string());
+
+    let json = serde_json::to_string(&docs).expect("serialize docs");
+    std::fs::write(saved_path.with_extension("json"), json).expect("write docs");
+
+    assert!(
+        RagEngine::load(&cfg).is_err(),
+        "Index/document count mismatch must be rejected"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup temp directory");
+}
+
+#[test]
+fn test_rag_load_rejects_document_id_mismatch() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rustguard-rag-id-mismatch-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path: temp_dir.join("test_index"),
+        embedding_model: "integration-test-model".into(),
+    };
+
+    let engine = RagEngine::load(&cfg).expect("initial load failed");
+    engine.index.insert(&norm_vec(8, 1.0), 0);
+    engine.index.insert(&norm_vec(8, 2.0), 1);
+
+    let saved_path = engine.index.save(&cfg.index_path).expect("save index");
+
+    let mut docs = HashMap::new();
+    docs.insert(10, "First document".to_string());
+    docs.insert(11, "Second document".to_string());
+
+    let json = serde_json::to_string(&docs).expect("serialize docs");
+    std::fs::write(saved_path.with_extension("json"), json).expect("write docs");
+
+    assert!(
+        RagEngine::load(&cfg).is_err(),
+        "Index/document ID mismatch must be rejected"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup temp directory");
 }
