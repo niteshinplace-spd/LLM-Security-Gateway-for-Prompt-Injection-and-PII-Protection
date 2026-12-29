@@ -23,3 +23,7 @@ allowlist = ["http://127.0.0.1:11434"]
 
 [rag]
 enabled = false
+vector_dim = 768
+top_k = 5
+index_path = "./rag_index"
+embedding_model = "nomic-embed-text"

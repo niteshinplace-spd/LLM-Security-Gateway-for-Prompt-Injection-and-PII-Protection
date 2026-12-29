@@ -10,6 +10,9 @@ pub enum GatewayError {
     #[error("Bad request: {0}")]
     BadRequest(String),
 
+    #[error("Request body too large")]
+    PayloadTooLarge,
+
     #[error("Too many requests")]
     RateLimited,
 
@@ -48,6 +51,12 @@ impl IntoResponse for GatewayError {
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error".to_string(),
                 msg,
+                None,
+            ),
+            GatewayError::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error".to_string(),
+                "Request body exceeds the maximum allowed size.".to_string(),
                 None,
             ),
             GatewayError::RateLimited => (

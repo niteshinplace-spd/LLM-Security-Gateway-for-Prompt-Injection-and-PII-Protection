@@ -1452,3 +1452,43 @@ async fn test_chat_completions_blocks_secret_in_array_content() {
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+const TEST_MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+#[tokio::test]
+async fn test_chat_rejects_oversized_request_body() {
+    let app = setup_test_app();
+
+    let body = vec![b'a'; TEST_MAX_REQUEST_BODY_BYTES + 1];
+
+    let request = Request::builder()
+        .uri("/chat")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(response.headers().contains_key("x-request-id"));
+}
+
+#[tokio::test]
+async fn test_chat_completions_rejects_oversized_request_body() {
+    let app = setup_test_app();
+
+    let body = vec![b'a'; TEST_MAX_REQUEST_BODY_BYTES + 1];
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(response.headers().contains_key("x-request-id"));
+}

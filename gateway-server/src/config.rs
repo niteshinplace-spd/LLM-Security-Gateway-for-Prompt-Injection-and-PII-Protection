@@ -220,6 +220,14 @@ pub enum ConfigError {
 impl AppConfig {
     /// Load configuration from file (e.g. config.toml) and overlay environment variables.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        Self::load_internal(path, true)
+    }
+
+    pub fn load_for_ingestion<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        Self::load_internal(path, false)
+    }
+
+    fn load_internal<P: AsRef<Path>>(path: P, validate_auth: bool) -> Result<Self, ConfigError> {
         let mut config = if path.as_ref().exists() {
             let content = fs::read_to_string(path)?;
             toml::from_str::<AppConfig>(&content)?
@@ -334,7 +342,9 @@ impl AppConfig {
         }
 
         // Validate authentication before accepting the configuration.
-        config.security.validate_auth_config()?;
+        if validate_auth {
+            config.security.validate_auth_config()?;
+        }
 
         // Validate the upstream URL before accepting the configuration.
         config.validate_upstream_url()?;
@@ -459,10 +469,13 @@ impl AppConfig {
                     }
 
                     if ipv6.is_unique_local()
-                        || ipv6.is_unspecified()
-                        || ipv6.is_multicast()
-                        || segments[0] == 0x2002 // Block 6to4 addresses.
-                        || (segments[0] == 0x2001 && segments[1] == 0)
+    || ipv6.is_unspecified()
+    || ipv6.is_multicast()
+    || (segments[0] & 0xffc0) == 0xfec0 // Block deprecated site-local addresses.
+    || (segments[0] == 0x2001 && segments[1] == 0x0db8) // Block documentation addresses.
+    || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0) // Block documentation addresses.
+    || segments[0] == 0x2002 // Block 6to4 addresses.
+    || (segments[0] == 0x2001 && segments[1] == 0)
                     // Block Teredo addresses.
                     {
                         return Err(ConfigError::SsrfBlocked(format!(
@@ -685,6 +698,39 @@ mod tests {
             assert!(
                 config.validate_upstream_url().is_err(),
                 "Expected reserved IPv4 address {} to be blocked",
+                address
+            );
+        }
+    }
+
+    #[test]
+    fn test_ingestion_config_load_does_not_require_auth_token() {
+        let config = AppConfig::load_for_ingestion("nonexistent-test-config.toml");
+
+        assert!(config.is_ok());
+    }
+
+    #[test]
+    fn test_normal_config_load_still_requires_auth_token() {
+        let config = AppConfig::load("nonexistent-test-config.toml");
+
+        assert!(matches!(config, Err(ConfigError::InvalidAuthConfig)));
+    }
+
+    #[test]
+    fn test_ipv6_reserved_addresses_blocked() {
+        let mut config = AppConfig::default();
+
+        for address in [
+            "http://[fec0::1]",
+            "http://[2001:db8::1]",
+            "http://[3fff::1]",
+        ] {
+            config.upstream.base_url = address.to_string();
+
+            assert!(
+                config.validate_upstream_url().is_err(),
+                "Expected reserved IPv6 address {} to be blocked",
                 address
             );
         }

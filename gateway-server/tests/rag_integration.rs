@@ -47,7 +47,7 @@ fn test_app_config_rag_field_accessible() {
     let config = AppConfig::default();
     // Mirrors the access pattern used in handlers: state.config.rag.vector_dim
     assert_eq!(
-        config.rag.vector_dim, 384,
+        config.rag.vector_dim, 768,
         "state.config.rag.vector_dim should equal the RagConfig default"
     );
 }
@@ -179,20 +179,12 @@ fn test_rag_index_and_docs_survive_save_reload() {
     {
         let mut engine = RagEngine::load(&cfg).expect("initial load failed");
 
-        engine.index.insert(&query, 0);
-        engine.docs.insert(0, "First persisted document".into());
+        engine.insert(&query, 0, "First persisted document".into());
 
         let second = norm_vec(8, 2.0);
-        engine.index.insert(&second, 1);
-        engine.docs.insert(1, "Second persisted document".into());
+        engine.insert(&second, 1, "Second persisted document".into());
 
-        let saved_index_path = engine
-            .index
-            .save(&cfg.index_path)
-            .expect("index save failed");
-
-        let json = serde_json::to_string_pretty(&engine.docs).expect("serialize document map");
-        std::fs::write(saved_index_path.with_extension("json"), json).expect("write document map");
+        engine.save(&cfg.index_path).expect("RAG save failed");
     }
 
     let restored = RagEngine::load(&cfg).expect("reload persisted RAG engine failed");
@@ -208,6 +200,159 @@ fn test_rag_index_and_docs_survive_save_reload() {
     );
 
     std::fs::remove_dir_all(&temp_dir).expect("cleanup temp directory");
+}
+
+#[test]
+fn test_rag_load_recovers_previous_generation_when_latest_is_corrupt() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rustguard-rag-recovery-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path: temp_dir.join("test_index"),
+        embedding_model: "integration-test-model".into(),
+    };
+
+    let mut engine = RagEngine::load(&cfg).expect("initial load failed");
+
+    engine.insert(&norm_vec(8, 1.0), 0, "First generation document".into());
+    engine.save(&cfg.index_path).expect("first save failed");
+
+    engine.insert(&norm_vec(8, 2.0), 1, "Second generation document".into());
+    engine.save(&cfg.index_path).expect("second save failed");
+
+    let mut manifests: Vec<_> = std::fs::read_dir(&temp_dir)
+        .expect("read temp directory")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("test_index.manifest.") && name.ends_with(".json")
+                })
+        })
+        .collect();
+
+    manifests.sort_by(|a, b| b.cmp(a));
+
+    assert_eq!(manifests.len(), 2, "Expected two saved generations");
+
+    let latest_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifests[0]).expect("read latest manifest"))
+            .expect("parse latest manifest");
+
+    let generation = latest_manifest["generation"]
+        .as_str()
+        .expect("manifest generation missing");
+
+    let latest_docs_path = temp_dir.join(generation).with_extension("json");
+
+    std::fs::write(&latest_docs_path, b"corrupted JSON")
+        .expect("corrupt latest generation document map");
+
+    let restored = RagEngine::load(&cfg).expect("recovery from older generation failed");
+
+    assert_eq!(restored.docs.len(), 1);
+    assert_eq!(restored.docs[&0], "First generation document");
+    assert!(!restored.docs.contains_key(&1));
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup temp directory");
+}
+
+#[test]
+fn test_rag_load_rejects_missing_embedding_metadata() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rustguard-rag-missing-meta-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path: temp_dir.join("test_index"),
+        embedding_model: "integration-test-model".into(),
+    };
+
+    let mut engine = RagEngine::load(&cfg).expect("initial load failed");
+    engine.insert(&norm_vec(8, 1.0), 0, "Test document".into());
+    engine.index.save(&cfg.index_path).expect("save index");
+
+    let docs_path = cfg.index_path.with_extension("json");
+    std::fs::write(
+        &docs_path,
+        serde_json::to_string(&engine.docs).expect("serialize docs"),
+    )
+    .expect("write docs");
+
+    assert!(
+        RagEngine::load(&cfg).is_err(),
+        "Missing embedding metadata must be rejected"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup");
+}
+
+#[test]
+fn test_rag_load_rejects_embedding_model_mismatch() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rustguard-rag-model-meta-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path: temp_dir.join("test_index"),
+        embedding_model: "integration-test-model".into(),
+    };
+
+    let mut engine = RagEngine::load(&cfg).expect("initial load failed");
+    engine.insert(&norm_vec(8, 1.0), 0, "Test document".into());
+    engine.save(&cfg.index_path).expect("save index");
+
+    let mut changed_cfg = cfg.clone();
+    changed_cfg.embedding_model = "different-model".into();
+
+    assert!(
+        RagEngine::load(&changed_cfg).is_err(),
+        "Embedding model mismatch must be rejected"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup");
+}
+
+#[test]
+fn test_rag_load_rejects_embedding_dimension_mismatch() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rustguard-rag-dim-meta-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp directory");
+
+    let cfg = RagConfig {
+        enabled: true,
+        vector_dim: 8,
+        top_k: 2,
+        index_path: temp_dir.join("test_index"),
+        embedding_model: "integration-test-model".into(),
+    };
+
+    let mut engine = RagEngine::load(&cfg).expect("initial load failed");
+    engine.insert(&norm_vec(8, 1.0), 0, "Test document".into());
+    engine.save(&cfg.index_path).expect("save index");
+
+    let mut changed_cfg = cfg.clone();
+    changed_cfg.vector_dim = 16;
+
+    assert!(
+        RagEngine::load(&changed_cfg).is_err(),
+        "Embedding dimension mismatch must be rejected"
+    );
+
+    std::fs::remove_dir_all(&temp_dir).expect("cleanup");
 }
 
 #[test]

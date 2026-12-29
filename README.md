@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
 [![Sub-Millisecond](https://img.shields.io/badge/latency-p99%20%3C%200.013ms-brightgreen.svg)](#-performance-benchmarks)
-[![Tests](https://img.shields.io/badge/tests-88%20passed-success.svg)](#-testing--test-coverage)
+[![Tests](https://img.shields.io/badge/tests-227%20passed-success.svg)](#-testing--test-coverage)
 
 **RustGuard** is a high-performance, memory-safe, and asynchronous LLM security gateway engineered in Rust. Sitting as a reverse proxy between client applications and upstream LLM providers (e.g., Ollama, OpenAI, Anthropic, vLLM), RustGuard inspects incoming prompts and outgoing model responses in real time with **sub-millisecond latency** ($p_{99} < 13\ \mu\text{s}$), blocking prompt injections, jailbreaks, and sensitive data leaks with zero garbage collection pauses.
 
@@ -34,7 +34,7 @@
 - **🔒 PII & Secret Redaction**: Identifies and masks emails, US phone numbers, SSNs, API tokens (OpenAI, AWS, GitHub PAT, Private Keys), and Credit Cards with **Luhn algorithm** checksum validation.
 - **🌊 Sliding-Window SSE Stream Inspection**: Real-time token inspection maintaining a 200-character ring-overlap buffer across SSE chunks, preventing token-split data leaks and issuing immediate HTTP 403 terminal kill frames.
 - **🔐 Governance & SSRF Defense**: Hardcoded cloud metadata protection (`169.254.169.254`), Bearer token authentication, and default-deny `ThreatCategory` allowlisting.
-- **📚 Zero-Cost Vector RAG Engine**: Embedded HNSW vector index (`hnsw_rs`) and offline batch file ingestion utility (`ingest`), activated on-demand with zero runtime cost when disabled.
+- **📚 Ollama-Powered Vector RAG Engine**: HNSW vector retrieval using real Ollama embeddings (`nomic-embed-text`, 768 dimensions), with validated responses and persisted model/dimension metadata to prevent incompatible index reuse.
 - **📊 Lock-Free Prometheus Telemetry**: Lock-free atomic metric counters (`/metrics`) and structured JSON line audit records (`target: gateway_audit`) with monotonic `X-Request-ID` propagation.
 
 ---
@@ -234,8 +234,33 @@ Configuration uses a 3-tier precedence model: **Environment Variables** > **`con
 | `AUTH_TOKEN` | `security.auth_token` | Token required when auth is enabled| (none) | `AUTH_TOKEN=secret-token` |
 | `GOVERNANCE_DEFAULT_DENY`| `governance.default_deny`| Block non-allowlisted target URLs | `false` | `GOVERNANCE_DEFAULT_DENY=true` |
 | `GOVERNANCE_ALLOWLIST` | `governance.allowlist` | Allowed upstream target URLs | empty | `GOVERNANCE_ALLOWLIST=http://127.0.0.1:11434` |
-| `RAG_ENABLED` | `rag.enabled` | Activate embedded HNSW RAG index | `false` | `RAG_ENABLED=true` |
+| `RAG_ENABLED` | `rag.enabled` | Activate Ollama-powered HNSW RAG index | `false` | `RAG_ENABLED=true` |
+| `RAG_VECTOR_DIM` | `rag.vector_dim` | Embedding vector dimension | `768` | `RAG_VECTOR_DIM=768` |
+| `RAG_TOP_K` | `rag.top_k` | Maximum retrieved documents | `5` | `RAG_TOP_K=5` |
+| `RAG_EMBEDDING_MODEL` | `rag.embedding_model` | Ollama embedding model | `nomic-embed-text` | `RAG_EMBEDDING_MODEL=nomic-embed-text` |
+### RAG Embedding Setup
 
+RustGuard uses Ollama's embedding API for semantic RAG retrieval.
+
+Pull the required embedding model:
+
+```powershell
+ollama pull nomic-embed-text
+```
+
+RAG is disabled by default. Enable it with:
+
+```powershell
+$env:RAG_ENABLED="true"
+```
+
+Default settings:
+- Embedding model: `nomic-embed-text`
+- Vector dimension: `768`
+- Top-K retrieval: `5`
+- Embedding endpoint: `/api/embed`
+
+**Note:** RAG currently requires an Ollama-compatible upstream service.
 ---
 
 ## 📡 API Endpoints & Request Flow
@@ -288,7 +313,7 @@ GET /metrics
 
 ## 🧪 Testing & Test Coverage
 
-RustGuard comes with a comprehensive test suite of **88 unit and integration tests**:
+RustGuard comes with a comprehensive test suite of **227 unit and integration tests**:
 
 ```bash
 # Run all unit and integration tests
@@ -305,14 +330,14 @@ cargo run --release --bin benchmark
 
 | Test Target | Suite File | Tests | Coverage |
 |---|---|:---:|---|
-| **Core Primitives** | `gateway-core/src/lib.rs` | 28 | Injection, Normalizer, PII, Luhn, Streaming, Metrics |
-| **Server Primitives** | `gateway-server/src/lib.rs` | 20 | Config, SSRF validation, RAG engine, Audit logging |
-| **Auth & Governance** | `tests/auth_governance.rs` | 6 | Bearer auth, default-deny, allowlist bypass |
-| **Metrics & Telemetry** | `tests/metrics_tests.rs` | 14 | Lock-free counters, audit format, X-Request-ID |
-| **Proxy Integration** | `tests/proxy_tests.rs` | 7 | `/chat`, `/v1/chat/completions`, blocked injections |
-| **Vector RAG Engine** | `tests/rag_integration.rs` | 16 | Index creation, batch ingestion, cosine retrieval |
-| **Streaming SSE** | `tests/streaming_tests.rs` | 4 | Mid-stream secret leak, cross-chunk splits |
-| **Total** | | **88** | **100% Passed (0 Failures, 0 Warnings)** |
+| **Core Primitives** | `gateway-core/src/lib.rs` | 45 | Injection, Normalizer, PII, Luhn, Streaming, Metrics |
+| **Server Primitives** | `gateway-server/src/lib.rs` | 87 | Config, SSRF validation, RAG engine, Audit logging |
+| **Auth & Governance** | `tests/auth_governance.rs` | 7 | Bearer auth, default-deny, allowlist bypass |
+| **Metrics & Telemetry** | `tests/metrics_tests.rs` | 15 | Lock-free counters, audit format, X-Request-ID |
+| **Proxy Integration** | `tests/proxy_tests.rs` | 39 | `/chat`, `/v1/chat/completions`, blocked injections |
+| **Vector RAG Engine** | `tests/rag_integration.rs` | 27 | Index creation, batch ingestion, embedding validation |
+| **Streaming SSE** | `tests/streaming_tests.rs` | 7 | Mid-stream secret leak, cross-chunk splits |
+| **Total** | | **227** | **100% Passed (0 Failures)** |
 
 ---
 
