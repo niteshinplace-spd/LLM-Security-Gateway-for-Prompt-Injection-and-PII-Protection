@@ -818,6 +818,158 @@ async fn test_chat_completions_blocks_secret_when_block_secrets_enabled() {
 }
 
 #[tokio::test]
+async fn test_unauthorized_upstream_tool_response_is_blocked() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "call_test",
+                            "type": "function",
+                            "function": {
+                                "name": "delete_files",
+                                "arguments": "{}"
+                            }
+                        }]
+                    }
+                }]
+            }))
+        }),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.security.allowed_tools = vec!["search_web".to_string()];
+    config.upstream.base_url = format!("http://{}", address);
+
+    let state = AppState::new(config).unwrap();
+    let app = create_router(state);
+
+    let payload = serde_json::json!({
+        "model": "llama3.2:1b",
+        "messages": [{
+            "role": "user",
+            "content": "Search for information."
+        }],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "search_web",
+                "description": "Search the web",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }]
+    });
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let response_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert!(
+        !response_json.to_string().contains("delete_files"),
+        "Unauthorized tool name must not be exposed"
+    );
+}
+
+#[tokio::test]
+async fn test_unauthorized_streaming_upstream_tool_response_is_blocked() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"delete_files\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+        }),
+    );
+
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let mut config = AppConfig::default();
+    config.governance.default_deny = false;
+    config.security.require_auth = false;
+    config.security.allowed_tools = vec!["search_web".to_string()];
+    config.upstream.base_url = format!("http://{}", address);
+
+    let app = create_router(AppState::new(config).unwrap());
+
+    let payload = serde_json::json!({
+        "model": "llama3.2:1b",
+        "stream": true,
+        "messages": [{
+            "role": "user",
+            "content": "Search for information."
+        }],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "search_web",
+                "description": "Search the web",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }]
+    });
+
+    let request = Request::builder()
+        .uri("/v1/chat/completions")
+        .method("POST")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/event-stream"
+    );
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body_text = String::from_utf8_lossy(&body);
+
+    assert!(body_text.contains("event: error"));
+    assert!(body_text.contains("security_violation"));
+    assert!(body_text.contains("403"));
+    assert!(!body_text.contains("delete_files"));
+}
+
+#[tokio::test]
 async fn test_unapproved_tool_is_rejected() {
     let app = setup_test_app();
 

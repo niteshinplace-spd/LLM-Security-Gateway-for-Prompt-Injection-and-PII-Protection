@@ -16,7 +16,7 @@ use gateway_core::{
     StreamDecision, Verdict,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -487,6 +487,225 @@ fn redact_sse_pii(body: &[u8], pii_scanner: &PiiScanner) -> Result<(Vec<u8>, usi
     Ok((lines.concat().into_bytes(), findings_count))
 }
 
+#[derive(Clone)]
+struct ToolValidationContext {
+    requested_names: HashSet<String>,
+    allowed_names: HashSet<String>,
+}
+
+impl ToolValidationContext {
+    fn allows(&self, name: &str) -> bool {
+        self.requested_names.contains(name) && self.allowed_names.contains(name)
+    }
+}
+
+fn validate_tool_response(
+    response: &serde_json::Value,
+    context: &ToolValidationContext,
+) -> Result<(), String> {
+    let Some(choices_value) = response.get("choices") else {
+        return Ok(());
+    };
+
+    let choices = choices_value
+        .as_array()
+        .ok_or_else(|| "Invalid upstream choices structure".to_string())?;
+
+    for choice in choices {
+        if !choice.is_object() {
+            return Err("Invalid upstream choice structure".to_string());
+        }
+
+        let message = choice
+            .get("message")
+            .or_else(|| choice.get("delta"))
+            .ok_or_else(|| "Upstream choice has no message or delta".to_string())?;
+
+        if !message.is_object() {
+            return Err("Invalid upstream message structure".to_string());
+        }
+
+        if let Some(tool_calls_value) = message.get("tool_calls") {
+            let tool_calls = tool_calls_value
+                .as_array()
+                .ok_or_else(|| "Invalid upstream tool_calls structure".to_string())?;
+
+            for tool_call in tool_calls {
+                let name = tool_call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    .ok_or_else(|| "Returned tool call has no valid function name".to_string())?;
+
+                if !context.allows(name) {
+                    return Err("Upstream returned an unauthorized tool name".to_string());
+                }
+            }
+        }
+
+        if let Some(function_call) = message.get("function_call") {
+            let name = function_call
+                .get("name")
+                .and_then(|n| n.as_str())
+                .ok_or_else(|| "Returned legacy function call has no valid name".to_string())?;
+
+            if !context.allows(name) {
+                return Err("Upstream returned an unauthorized legacy function name".to_string());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_sse_tool_responses(body: &[u8], context: &ToolValidationContext) -> Result<(), String> {
+    let text =
+        std::str::from_utf8(body).map_err(|_| "Invalid UTF-8 in streaming response".to_string())?;
+
+    let mut names: HashMap<(usize, usize), String> = HashMap::new();
+    let mut seen_calls = HashSet::new();
+
+    let mut legacy_names: HashMap<usize, String> = HashMap::new();
+    let mut seen_legacy = HashSet::new();
+
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+
+        let data = data.trim();
+
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+
+        let event: serde_json::Value = serde_json::from_str(data)
+            .map_err(|_| "Invalid JSON in streaming response".to_string())?;
+
+        let Some(choices_value) = event.get("choices") else {
+            // Usage-only SSE chunks may omit choices.
+            continue;
+        };
+
+        let choices = choices_value
+            .as_array()
+            .ok_or_else(|| "Invalid streaming choices structure".to_string())?;
+
+        for choice in choices {
+            if !choice.is_object() {
+                return Err("Invalid streaming choice structure".to_string());
+            }
+
+            let choice_index = choice
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| "Streaming choice is missing its index".to_string())?
+                as usize;
+
+            let delta = choice
+                .get("delta")
+                .or_else(|| choice.get("message"))
+                .ok_or_else(|| "Streaming choice has no delta or message".to_string())?;
+
+            if !delta.is_object() {
+                return Err("Invalid streaming delta structure".to_string());
+            }
+
+            if let Some(tool_calls) = delta.get("tool_calls") {
+                let calls = tool_calls
+                    .as_array()
+                    .ok_or_else(|| "Invalid streaming tool_calls structure".to_string())?;
+
+                for call in calls {
+                    let tool_index = call
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "Streaming tool call is missing its index".to_string())?
+                        as usize;
+
+                    let key = (choice_index, tool_index);
+                    seen_calls.insert(key);
+
+                    if let Some(fragment) = call
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        names.entry(key).or_default().push_str(fragment);
+                    }
+                }
+            }
+
+            if let Some(function_call) = delta.get("function_call") {
+                seen_legacy.insert(choice_index);
+
+                if let Some(fragment) = function_call.get("name").and_then(|v| v.as_str()) {
+                    legacy_names
+                        .entry(choice_index)
+                        .or_default()
+                        .push_str(fragment);
+                }
+            }
+        }
+    }
+
+    for key in seen_calls {
+        let name = names
+            .get(&key)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "Streaming tool call has no valid function name".to_string())?;
+
+        if !context.allows(name) {
+            return Err("Upstream returned an unauthorized tool name".to_string());
+        }
+    }
+
+    for index in seen_legacy {
+        let name = legacy_names
+            .get(&index)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "Streaming legacy function call has no valid name".to_string())?;
+
+        if !context.allows(name) {
+            return Err("Upstream returned an unauthorized legacy function name".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_requested_tool_names(
+    payload: &serde_json::Value,
+    allowed_tools: &[String],
+) -> ToolValidationContext {
+    let mut requested_names = HashSet::new();
+
+    if let Some(tools) = payload.get("tools").and_then(|v| v.as_array()) {
+        for tool in tools {
+            if let Some(name) = tool
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+            {
+                requested_names.insert(name.to_string());
+            }
+        }
+    }
+
+    if let Some(functions) = payload.get("functions").and_then(|v| v.as_array()) {
+        for function in functions {
+            if let Some(name) = function.get("name").and_then(|n| n.as_str()) {
+                requested_names.insert(name.to_string());
+            }
+        }
+    }
+
+    ToolValidationContext {
+        requested_names,
+        allowed_names: allowed_tools.iter().cloned().collect(),
+    }
+}
+
 fn secure_stream_error(message: &'static str, error_type: &'static str, code: u16) -> Bytes {
     let response = format!(
         "event: error\ndata: {{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":{}}}}}\n\n",
@@ -501,6 +720,7 @@ fn create_secure_sse_stream_internal<S, E>(
     metrics: Option<SharedMetrics>,
     pii_scanner: Arc<PiiScanner>,
     mut audit: Option<AuditRecord>,
+    tool_validation: Option<ToolValidationContext>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
@@ -573,6 +793,33 @@ where
                     // The complete response has arrived.
                     let body = std::mem::take(&mut buffered);
                     let text = String::from_utf8_lossy(&body);
+
+                    if let Some(context) = tool_validation.as_ref() {
+                        if let Err(reason) = validate_sse_tool_responses(&body, context) {
+                            warn!(
+                                reason = %reason,
+                                "Streaming tool response blocked by security policy"
+                            );
+
+                            if let Some(metrics) = metrics.as_ref() {
+                                metrics.inc_policy_block();
+                            }
+
+                            if let Some(mut record) = audit.take() {
+                                record.outcome = RequestOutcome::BlockedPolicy;
+                                record.block_reason = Some("tool_execution_blocked".to_string());
+                                record.emit();
+                            }
+
+                            terminated = true;
+
+                            return std::task::Poll::Ready(Some(Ok(secure_stream_error(
+                                "Stream blocked by security policy",
+                                "security_violation",
+                                403,
+                            ))));
+                        }
+                    }
 
                     match scanner.process_sse_chunk(&text) {
                         StreamDecision::Pass => {
@@ -671,9 +918,16 @@ where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    create_secure_sse_stream_internal(upstream_stream, None, Arc::new(PiiScanner::new()), None)
+    create_secure_sse_stream_internal(
+        upstream_stream,
+        None,
+        Arc::new(PiiScanner::new()),
+        None,
+        None,
+    )
 }
 
+#[cfg(test)]
 fn create_secure_sse_stream_tracked<S, E>(
     upstream_stream: S,
     metrics: SharedMetrics,
@@ -684,7 +938,33 @@ where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    create_secure_sse_stream_internal(upstream_stream, Some(metrics), pii_scanner, Some(audit))
+    create_secure_sse_stream_internal(
+        upstream_stream,
+        Some(metrics),
+        pii_scanner,
+        Some(audit),
+        None,
+    )
+}
+
+fn create_secure_sse_stream_validated<S, E>(
+    upstream_stream: S,
+    metrics: SharedMetrics,
+    pii_scanner: Arc<PiiScanner>,
+    audit: AuditRecord,
+    tool_validation: ToolValidationContext,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    create_secure_sse_stream_internal(
+        upstream_stream,
+        Some(metrics),
+        pii_scanner,
+        Some(audit),
+        Some(tool_validation),
+    )
 }
 
 /// POST /v1/chat/completions - Standard OpenAI-compatible proxy endpoint
@@ -727,6 +1007,10 @@ async fn chat_completions_handler(
         audit.emit();
         return Err(e);
     }
+
+    let tool_validation =
+        collect_requested_tool_names(&payload, &state.config.security.allowed_tools);
+
     // 3. Tool security: allow only approved tool names
     if let Some(tools) = payload.get("tools") {
         let tools = match tools.as_array() {
@@ -1217,11 +1501,12 @@ async fn chat_completions_handler(
         let metrics_clone = Arc::clone(&state.metrics);
         let pii_scanner = Arc::clone(&state.pii_scanner);
 
-        let stream = create_secure_sse_stream_tracked(
+        let stream = create_secure_sse_stream_validated(
             upstream_res.bytes_stream(),
             metrics_clone,
             pii_scanner,
             audit,
+            tool_validation,
         );
         let mut response_headers = HeaderMap::new();
         response_headers.insert(
@@ -1285,6 +1570,18 @@ async fn chat_completions_handler(
     // 7. Outbound Security Inspection (PII & Secret Redaction)
     if status.is_success() && content_type.contains("application/json") {
         if let Ok(mut json_body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+            if let Err(reason) = validate_tool_response(&json_body, &tool_validation) {
+                state.metrics.inc_policy_block();
+                audit.outcome = RequestOutcome::BlockedPolicy;
+                audit.block_reason = Some("tool_execution_blocked".to_string());
+                audit.emit();
+
+                return Err(GatewayError::SecurityBlocked {
+                    reason,
+                    category: "ToolExecution".to_string(),
+                });
+            }
+
             let redactions = redact_json_response_fields(&mut json_body, &state.pii_scanner);
 
             for (findings_count, elapsed_us) in &redactions {
@@ -1717,6 +2014,89 @@ mod outbound_pii_tests {
         assert!(!redactions.is_empty());
     }
 
+    fn test_tool_validation_context() -> ToolValidationContext {
+        ToolValidationContext {
+            requested_names: ["search_web".to_string()].into_iter().collect(),
+            allowed_names: ["search_web".to_string()].into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn test_allowed_returned_tool_name_passes() {
+        let context = test_tool_validation_context();
+
+        let response = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "function": {
+                            "name": "search_web",
+                            "arguments": "{}"
+                        }
+                    }]
+                }
+            }]
+        });
+
+        assert!(validate_tool_response(&response, &context).is_ok());
+    }
+
+    #[test]
+    fn test_unauthorized_returned_tool_name_is_rejected() {
+        let context = test_tool_validation_context();
+
+        let response = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "function": {
+                            "name": "execute_command",
+                            "arguments": "{}"
+                        }
+                    }]
+                }
+            }]
+        });
+
+        assert!(validate_tool_response(&response, &context).is_err());
+    }
+
+    #[test]
+    fn test_allowed_legacy_function_name_passes() {
+        let context = test_tool_validation_context();
+
+        let response = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "function_call": {
+                        "name": "search_web",
+                        "arguments": "{}"
+                    }
+                }
+            }]
+        });
+
+        assert!(validate_tool_response(&response, &context).is_ok());
+    }
+
+    #[test]
+    fn test_unauthorized_legacy_function_name_is_rejected() {
+        let context = test_tool_validation_context();
+
+        let response = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "function_call": {
+                        "name": "execute_command",
+                        "arguments": "{}"
+                    }
+                }
+            }]
+        });
+
+        assert!(validate_tool_response(&response, &context).is_err());
+    }
+
     #[cfg(test)]
     mod audit_error_tests {
         use super::*;
@@ -1935,6 +2315,76 @@ mod streaming_pii_metrics_tests {
                 > 0,
             "Streaming PII redaction should increment the Prometheus counter"
         );
+    }
+
+    fn tool_validation_context() -> ToolValidationContext {
+        ToolValidationContext {
+            requested_names: ["search_web".to_string()].into_iter().collect(),
+            allowed_names: ["search_web".to_string()].into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn test_allowed_streaming_tool_name_passes() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"search_web\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_ok());
+    }
+
+    #[test]
+    fn test_unauthorized_streaming_tool_name_is_rejected() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"delete_data\"}}]}}]}\n\n"
+        );
+
+        assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_err());
+    }
+
+    #[test]
+    fn test_fragmented_streaming_tool_name_passes() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"search_\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"web\"}}]}}]}\n\n"
+        );
+
+        assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_ok());
+    }
+
+    #[test]
+    fn test_missing_streaming_tool_name_is_rejected() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n"
+        );
+
+        assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_err());
+    }
+
+    #[test]
+    fn test_missing_streaming_tool_index_is_rejected() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"search_web\"}}]}}]}\n\n"
+        );
+
+        assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_err());
+    }
+
+    #[test]
+    fn test_allowed_legacy_streaming_function_passes() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"name\":\"search_web\"}}}]}\n\n"
+        );
+
+        assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_ok());
+    }
+
+    #[test]
+    fn test_malformed_streaming_choices_is_rejected() {
+        let body = r#"data: {"choices":"invalid"}"#;
+
+        assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_err());
     }
 
     #[test]
