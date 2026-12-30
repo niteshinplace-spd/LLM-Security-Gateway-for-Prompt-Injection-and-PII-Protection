@@ -137,7 +137,6 @@ pub struct HealthResponse {
 }
 
 /// Build the Axum router with all proxy routes.
-
 fn attach_request_id(mut response: Response, request_id: &str) -> Response {
     if let Ok(value) = request_id.parse() {
         response.headers_mut().insert("x-request-id", value);
@@ -309,7 +308,6 @@ async fn health_handler() -> impl IntoResponse {
 }
 
 /// GET /metrics — Prometheus text-format exposition of all gateway counters.
-
 async fn metrics_handler(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(error) = state.config.security.enforce_auth(&headers) {
         state.metrics.inc_policy_block();
@@ -331,7 +329,6 @@ async fn metrics_handler(State(state): State<AppState>, headers: HeaderMap) -> i
 /// Buffers an upstream response up to the configured size limit.
 /// Scans the complete response before sending any content to the client.
 /// Blocks the response if a security violation or size limit is detected.
-
 const MAX_SECURE_STREAM_BYTES: usize = 1024 * 1024; // 1 MB
 const MAX_NON_STREAM_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MB
 /// Redact PII across complete SSE text fields, including text split between events.
@@ -783,8 +780,7 @@ where
 
                     terminated = true;
 
-                    return std::task::Poll::Ready(Some(Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    return std::task::Poll::Ready(Some(Err(std::io::Error::other(
                         "Upstream stream failed",
                     ))));
                 }
@@ -1166,7 +1162,7 @@ async fn chat_completions_handler(
             || obj
                 .get("model")
                 .and_then(|v| v.as_str())
-                .map_or(false, str::is_empty)
+                .is_some_and(str::is_empty)
         {
             obj.insert(
                 "model".to_string(),
@@ -2259,7 +2255,7 @@ mod streaming_pii_metrics_tests {
         let scanner = Arc::new(PiiScanner::new());
 
         let upstream = futures_util::stream::iter(vec![Err::<Bytes, std::io::Error>(
-            std::io::Error::new(std::io::ErrorKind::Other, "sensitive.internal.server"),
+            std::io::Error::other("sensitive.internal.server"),
         )]);
 
         let audit = AuditRecord::new("test-request".to_string(), "test".to_string());
@@ -2336,9 +2332,7 @@ mod streaming_pii_metrics_tests {
 
     #[test]
     fn test_unauthorized_streaming_tool_name_is_rejected() {
-        let body = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"delete_data\"}}]}}]}\n\n"
-        );
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"delete_data\"}}]}}]}\n\n";
 
         assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_err());
     }
@@ -2355,27 +2349,21 @@ mod streaming_pii_metrics_tests {
 
     #[test]
     fn test_missing_streaming_tool_name_is_rejected() {
-        let body = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n"
-        );
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n";
 
         assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_err());
     }
 
     #[test]
     fn test_missing_streaming_tool_index_is_rejected() {
-        let body = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"search_web\"}}]}}]}\n\n"
-        );
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"search_web\"}}]}}]}\n\n";
 
         assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_err());
     }
 
     #[test]
     fn test_allowed_legacy_streaming_function_passes() {
-        let body = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"name\":\"search_web\"}}}]}\n\n"
-        );
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"name\":\"search_web\"}}}]}\n\n";
 
         assert!(validate_sse_tool_responses(body.as_bytes(), &tool_validation_context()).is_ok());
     }

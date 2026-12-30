@@ -425,13 +425,15 @@ fn test_ingest_doc_map_empty_roundtrip() {
 /// the handler access pattern introduced in Phase 5.
 #[test]
 fn test_rag_request_path_vector_dim_from_state_config() {
-    let mut config = AppConfig::default();
-    config.rag = RagConfig {
-        enabled: true,
-        vector_dim: 512,
-        top_k: 5,
-        index_path: PathBuf::from("./rag_index"),
-        embedding_model: "custom".into(),
+    let config = AppConfig {
+        rag: RagConfig {
+            enabled: true,
+            vector_dim: 512,
+            top_k: 5,
+            index_path: PathBuf::from("./rag_index"),
+            embedding_model: "custom".into(),
+        },
+        ..AppConfig::default()
     };
 
     // Simulate what a handler does: state.config.rag.vector_dim

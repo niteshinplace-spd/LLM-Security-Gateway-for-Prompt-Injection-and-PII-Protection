@@ -90,6 +90,9 @@ impl VectorIndex {
     pub fn len(&self) -> usize {
         self.hnsw.get_nb_point()
     }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
     /// Return all external document IDs stored in the index.
     pub fn document_ids(&self) -> std::collections::HashSet<usize> {
@@ -786,7 +789,7 @@ mod tests {
         let mut engine = RagEngine::load(&cfg).expect("load failed");
 
         for i in 0..5 {
-            let mut vec = vec![0.0_f32; 4];
+            let mut vec = [0.0_f32; 4];
             vec[i % 4] = 1.0;
             engine.index.insert(&vec, i);
             engine.docs.insert(i, format!("Document #{}", i));
@@ -828,7 +831,7 @@ mod tests {
         let mut engine = RagEngine::load(&cfg).expect("load failed");
 
         for i in 0..5usize {
-            let mut vec = vec![0.0_f32; 4];
+            let mut vec = [0.0_f32; 4];
             vec[i % 4] += 1.0;
             let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
             let vec: Vec<f32> = vec.iter().map(|x| x / norm).collect();

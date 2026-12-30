@@ -180,7 +180,7 @@ impl GovernanceConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
     pub server: ServerConfig,
@@ -188,18 +188,6 @@ pub struct AppConfig {
     pub security: SecurityConfig,
     pub governance: GovernanceConfig,
     pub rag: RagConfig,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            upstream: UpstreamConfig::default(),
-            security: SecurityConfig::default(),
-            governance: GovernanceConfig::default(),
-            rag: RagConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -372,13 +360,13 @@ impl AppConfig {
         }
 
         // Check cloud metadata and link-local addresses.
-        if self.security.block_cloud_metadata {
-            if host.eq_ignore_ascii_case("metadata.google.internal") {
-                return Err(ConfigError::SsrfBlocked(format!(
-                    "Access to cloud metadata address '{}' is strictly prohibited",
-                    host
-                )));
-            }
+        if self.security.block_cloud_metadata
+            && host.eq_ignore_ascii_case("metadata.google.internal")
+        {
+            return Err(ConfigError::SsrfBlocked(format!(
+                "Access to cloud metadata address '{}' is strictly prohibited",
+                host
+            )));
         }
 
         // Check literal IP addresses.
