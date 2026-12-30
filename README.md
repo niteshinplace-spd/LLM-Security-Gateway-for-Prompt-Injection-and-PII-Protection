@@ -1,12 +1,11 @@
-# 🛡️ RustGuard: Rust-Native Sub-Millisecond LLM Security Gateway
+# 🛡️ RustGuard: Rust-Native LLM Security Gateway
 
 [![CI](https://github.com/niteshinplace-spd/LLM-Security-Gateway-for-Prompt-Injection-and-PII-Protection/actions/workflows/ci.yml/badge.svg)](https://github.com/niteshinplace-spd/LLM-Security-Gateway-for-Prompt-Injection-and-PII-Protection/actions)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
-[![Sub-Millisecond](https://img.shields.io/badge/latency-p99%20%3C%200.013ms-brightgreen.svg)](#-performance-benchmarks)
-[![Tests](https://img.shields.io/badge/tests-227%20passed-success.svg)](#-testing--test-coverage)
+[![Tests](https://img.shields.io/badge/tests-240%20passed-success.svg)](#-testing--test-coverage)
 
-**RustGuard** is a high-performance, memory-safe, and asynchronous LLM security gateway engineered in Rust. Sitting as a reverse proxy between client applications and upstream LLM providers (e.g., Ollama, OpenAI, Anthropic, vLLM), RustGuard inspects incoming prompts and outgoing model responses in real time with **sub-millisecond latency** ($p_{99} < 13\ \mu\text{s}$), blocking prompt injections, jailbreaks, and sensitive data leaks with zero garbage collection pauses.
+**RustGuard** is a high-performance, memory-safe, and asynchronous LLM security gateway engineered in Rust. Sitting as a reverse proxy between client applications and upstream LLM providers (e.g., Ollama, OpenAI, Anthropic, vLLM), RustGuard inspects incoming prompts and outgoing model responses in real time with low-overhead request processing, blocking prompt injections, jailbreaks, and sensitive data leaks with zero garbage collection pauses.
 
 ---
 
@@ -28,14 +27,14 @@
 
 ## ⚡ Key Capabilities
 
-- **🚀 Microsecond Execution ($p_{99} \approx 13\ \mu\text{s}$)**: Operates **5,800x faster at $p_{50}$** and **9,200x faster at $p_{99}$** than Python-based security gateways (Guardrails AI, Presidio, Llama-Guard).
-- **🛡️ Multi-Pattern Injection & Jailbreak Defense**: Uses the Aho-Corasick automaton to scan for instruction overrides, "DAN" mode jailbreaks, system prompt extractions, and markdown boundary escapes in microseconds.
+- **⚡ Efficient Security Processing**: Uses Rust-native components for request normalization and security inspection.
+- **🛡️ Multi-Pattern Injection & Jailbreak Defense**: Uses the Aho-Corasick automaton to scan for instruction overrides, "DAN" mode jailbreaks, system prompt extractions, and markdown boundary escapes.
 - **🔤 Unicode & Obfuscation Normalizer**: Defeats evasion attacks utilizing zero-width non-printable characters (`\u{200B}`, `\u{200C}`, `\u{200D}`, `\u{FEFF}`), fullwidth Unicode, homoglyphs, and embedded Base64 payload blobs.
 - **🔒 PII & Secret Redaction**: Identifies and masks emails, US phone numbers, SSNs, API tokens (OpenAI, AWS, GitHub PAT, Private Keys), and Credit Cards with **Luhn algorithm** checksum validation.
-- **🌊 Sliding-Window SSE Stream Inspection**: Real-time token inspection maintaining a 200-character ring-overlap buffer across SSE chunks, preventing token-split data leaks and issuing immediate HTTP 403 terminal kill frames.
+- **🌊 SSE Stream Inspection**: Buffers and validates streaming responses before forwarding them, with a 1 MB size limit to prevent unsafe or unauthorized content from reaching clients.
 - **🔐 Governance & SSRF Defense**: Hardcoded cloud metadata protection (`169.254.169.254`), Bearer token authentication, and default-deny `ThreatCategory` allowlisting.
 - **📚 Ollama-Powered Vector RAG Engine**: HNSW vector retrieval using real Ollama embeddings (`nomic-embed-text`, 768 dimensions), with validated responses and persisted model/dimension metadata to prevent incompatible index reuse.
-- **📊 Lock-Free Prometheus Telemetry**: Lock-free atomic metric counters (`/metrics`) and structured JSON line audit records (`target: gateway_audit`) with monotonic `X-Request-ID` propagation.
+- **📊 Lock-Free Prometheus Telemetry**: Lock-free atomic metric counters (`/metrics`) and structured JSON line audit records (`target: gateway_audit`) with UUID v4-based `X-Request-ID` generation.
 
 ---
 
@@ -107,7 +106,6 @@ RustGuard/
 ├── scripts/
 │   ├── demo.ps1                   # Interactive PowerShell live security demo
 │   └── demo.sh                    # Interactive Bash live security demo
-├── docs/                          # Architecture specs, PRD, and benchmark reports
 ├── Dockerfile                     # Multi-stage production container build
 ├── docker-compose.yml             # Orchestration for gateway + Prometheus
 ├── prometheus.yml                 # Prometheus scrape configuration
@@ -118,45 +116,30 @@ RustGuard/
 
 ## 📊 Performance Benchmarks
 
-Micro-benchmarks were generated using `criterion` (100 statistical samples per group) and pipeline load simulations over 20,000 requests.
+RustGuard includes Criterion micro-benchmarks for its core security components.
 
-### Micro-Benchmark Latency Profile (`cargo bench -p gateway-core`)
+The benchmark suite covers:
 
-| Security Primitive | Benchmark Scenario | Measured Mean Latency | Throughput |
-|---|---|---|---|
-| **Unicode Normalizer** | Short English Prompt (50B) | **1.62 µs** | 35.1 MiB/s |
-| **Unicode Normalizer** | Zero-width / Evasion Characters | **1.84 µs** | 37.3 MiB/s |
-| **Unicode Normalizer** | Fullwidth Japanese / Unicode | **1.65 µs** | 55.4 MiB/s |
-| **Injection Scanner** | Clean Benign Prompt | **2.55 µs** | 24.9 MiB/s |
-| **Injection Scanner** | Direct Prompt Injection | **3.56 µs** | 24.3 MiB/s |
-| **Injection Scanner** | "DAN" Jailbreak Attempt | **3.40 µs** | 27.4 MiB/s |
-| **PII & Secret Scanner** | Clean Benign Response | **543.45 ns (0.54 µs)** | — |
-| **PII & Secret Scanner** | Visa Card + Luhn Validation | **922.79 ns (0.92 µs)** | — |
-| **PII & Secret Scanner** | Dense Multi-PII In-Place Redaction | **2.59 µs** | — |
-| **Streaming Scanner** | Clean SSE Data Chunk (200-char window) | **332.58 µs (0.33 ms)** | — |
-| **Streaming Scanner** | Cross-Chunk Split Secret Detection | **387.50 µs (0.38 ms)** | — |
+- **Unicode Normalizer:** Prompt normalization and Unicode evasion cases.
+- **Injection Scanner:** Benign prompts, direct prompt injection, and jailbreak patterns.
+- **PII & Secret Scanner:** Sensitive-data detection and redaction.
+- **Streaming Scanner:** SSE chunk processing and cross-chunk secret detection.
 
-### High-Concurrency Load Profile (`cargo run --release --bin benchmark`)
+### Running Benchmarks
 
-| Concurrency | Throughput | $p_{50}$ Latency | $p_{90}$ Latency | $p_{95}$ Latency | $p_{99}$ Latency | Sub-ms SLA (< 1ms) |
-|---|---|---|---|---|---|:---:|
-| **1 Worker** | 225,198 RPS | 3 µs (0.003 ms) | 6 µs (0.006 ms) | 6 µs (0.006 ms) | 9 µs (0.009 ms) | ✅ **PASSED** |
-| **4 Workers** | 547,943 RPS | 6 µs (0.006 ms) | 9 µs (0.009 ms) | 10 µs (0.010 ms) | 12 µs (0.012 ms) | ✅ **PASSED** |
-| **16 Workers** | 871,505 RPS | 6 µs (0.006 ms) | 10 µs (0.010 ms) | 10 µs (0.010 ms) | 15 µs (0.015 ms) | ✅ **PASSED** |
-| **64 Workers** | **982,817 RPS** | **6 µs (0.006 ms)** | **10 µs (0.010 ms)** | **10 µs (0.010 ms)** | **13 µs (0.013 ms)** | ✅ **PASSED (76x faster)** |
+Run the following command from the repository root:
 
-### Comparison: RustGuard vs. Traditional Python Gateways
+```powershell
+cargo bench -p gateway-core
+```
 
-| Feature / Metric | Guardrails AI (Python) | Llama-Guard / Presidio | **RustGuard (This Project)** | Rust Advantage |
-|---|---|---|---|---|
-| **$p_{50}$ Latency** | ~35.0 ms | ~48.0 ms | **0.006 ms (6 µs)** | **5,800x faster** |
-| **$p_{99}$ Latency** | ~120.0 ms | ~160.0 ms | **0.013 ms (13 µs)** | **9,200x faster** |
-| **Peak Throughput** | ~2,500 RPS | ~1,200 RPS | **~982,000 RPS** | **390x higher** |
-| **Memory Footprint** | ~350 MB | ~520 MB | **~12 MB** | **97% memory reduction** |
-| **GC Latency Spikes**| Frequent | Frequent | **None (Deterministic RAII)**| Real-time SLA guarantee |
-| **Stream Chunk Safety**| Vulnerable | Vulnerable | **Sliding Window Ring Buffer** | Cross-chunk protected |
+Criterion generates benchmark reports in:
 
----
+```text
+target/criterion/
+```
+
+Performance results depend on hardware, operating system, compiler settings, and workload. No comparative throughput or latency guarantees are claimed.
 
 ## 🚀 Quickstart Guide
 
@@ -170,9 +153,9 @@ Micro-benchmarks were generated using `criterion` (100 statistical samples per g
 
 2. **Run the server in release mode:**
    ```bash
-   cargo run --release -p gateway-server
+   cargo run --release -p gateway-server --bin gateway-server
    ```
-   *The gateway binds to `http://127.0.0.1:3000`.*
+   *The gateway binds to `http://127.0.0.1:8080`.*
 
 ---
 
@@ -189,7 +172,7 @@ Micro-benchmarks were generated using `criterion` (100 statistical samples per g
    ```
 
 3. **Explore Prometheus Telemetry:**
-   Open `http://localhost:9090` in your browser to view metrics scraped automatically from `http://rustguard:3000/metrics`.
+   Open `http://localhost:9090` in your browser to view metrics scraped automatically from `http://host.docker.internal:8080/metrics`.
 
 ---
 
@@ -220,24 +203,35 @@ bash scripts/demo.sh
 
 ## ⚙️ Configuration Reference
 
-Configuration uses a 3-tier precedence model: **Environment Variables** > **`config.toml`** > **Defaults**.
+Configuration uses a 3-tier precedence model:
 
-| Environment Variable | Config Key | Description | Default | Example |
+**Environment Variables** > **`config.toml`** > **Built-in Defaults**.
+
+| Environment Variable | Config Key | Description | Built-in Default | Example |
 |---|---|---|---|---|
-| `SERVER_HOST` | `server.host` | Gateway listening interface | `0.0.0.0` | `SERVER_HOST=127.0.0.1` |
-| `SERVER_PORT` | `server.port` | Gateway listening TCP port | `3000` | `SERVER_PORT=8080` |
-| `SERVER_TIMEOUT_SECONDS`| `server.timeout_seconds`| Upstream request timeout (seconds)| `30` | `SERVER_TIMEOUT_SECONDS=60` |
-| `UPSTREAM_BASE_URL` | `upstream.base_url` | Upstream LLM base URL | `http://127.0.0.1:11434`| `UPSTREAM_BASE_URL=https://api.openai.com` |
-| `UPSTREAM_API_KEY` | `upstream.api_key` | Upstream Authorization Bearer key | (none) | `UPSTREAM_API_KEY=sk-...` |
-| `DEFAULT_MODEL` | `upstream.default_model`| Fallback LLM model name | `llama3.2:3b` | `DEFAULT_MODEL=gpt-4o-mini` |
-| `REQUIRE_AUTH` | `security.require_auth`| Enforce client Bearer token | `true` | `REQUIRE_AUTH=true` |
-| `AUTH_TOKEN` | `security.auth_token` | Token required when auth is enabled| (none) | `AUTH_TOKEN=secret-token` |
-| `GOVERNANCE_DEFAULT_DENY`| `governance.default_deny`| Block non-allowlisted target URLs | `false` | `GOVERNANCE_DEFAULT_DENY=true` |
-| `GOVERNANCE_ALLOWLIST` | `governance.allowlist` | Allowed upstream target URLs | empty | `GOVERNANCE_ALLOWLIST=http://127.0.0.1:11434` |
-| `RAG_ENABLED` | `rag.enabled` | Activate Ollama-powered HNSW RAG index | `false` | `RAG_ENABLED=true` |
+| `GATEWAY_HOST` | `server.host` | Gateway listening interface | `0.0.0.0` (built-in); `127.0.0.1` (config.toml) | `GATEWAY_HOST=127.0.0.1` |
+| `GATEWAY_PORT` | `server.port` | Gateway listening TCP port | `8080` | `GATEWAY_PORT=8080` |
+| `GATEWAY_TIMEOUT_SECONDS` | `server.timeout_seconds` | Upstream request timeout (seconds) | `60` | `GATEWAY_TIMEOUT_SECONDS=60` |
+| `UPSTREAM_BASE_URL` | `upstream.base_url` | Upstream LLM base URL | `http://127.0.0.1:11434` | `UPSTREAM_BASE_URL=http://127.0.0.1:11434` |
+| `UPSTREAM_CHAT_ENDPOINT` | `upstream.chat_endpoint` | Upstream chat completion endpoint | `/v1/chat/completions` | `UPSTREAM_CHAT_ENDPOINT=/v1/chat/completions` |
+| `UPSTREAM_DEFAULT_MODEL` | `upstream.default_model` | Default LLM model | `llama3.2:3b` (built-in); `llama3.2:1b` (config.toml) | `UPSTREAM_DEFAULT_MODEL=llama3.2:1b` |
+| `UPSTREAM_API_KEY` | `upstream.api_key` | Upstream authorization key | Empty | `UPSTREAM_API_KEY=your-key` |
+| `ALLOW_LOCALHOST` | `security.allow_localhost` | Allow localhost upstream targets | `true` | `ALLOW_LOCALHOST=true` |
+| `BLOCK_CLOUD_METADATA` | `security.block_cloud_metadata` | Block cloud metadata access | `true` | `BLOCK_CLOUD_METADATA=true` |
+| `ALLOW_DOCKER_HOST_GATEWAY` | `security.allow_docker_host_gateway` | Allow the configured Docker host gateway exception | `false` | `ALLOW_DOCKER_HOST_GATEWAY=true` |
+| `BLOCK_SECRETS` | `security.block_secrets` | Enable secret blocking | `true` | `BLOCK_SECRETS=true` |
+| `REQUIRE_AUTH` | `security.require_auth` | Enforce client Bearer authentication | `true` | `REQUIRE_AUTH=true` |
+| `AUTH_TOKEN` | `security.auth_token` | Bearer token required when authentication is enabled | None | `AUTH_TOKEN=your-secret-token` |
+| `GOVERNANCE_DEFAULT_DENY` | `governance.default_deny` | Block non-allowlisted targets by default | `true` | `GOVERNANCE_DEFAULT_DENY=false` |
+| `GOVERNANCE_ALLOWLIST` | `governance.allowlist` | Comma-separated allowed target URLs | Empty (`[]`) | `GOVERNANCE_ALLOWLIST=http://127.0.0.1:11434` |
+| `ALLOWED_TOOLS` | `security.allowed_tools` | Comma-separated allowed tool names | Empty | `ALLOWED_TOOLS=search_web` |
+| `RAG_ENABLED` | `rag.enabled` | Enable RAG retrieval | `false` | `RAG_ENABLED=true` |
 | `RAG_VECTOR_DIM` | `rag.vector_dim` | Embedding vector dimension | `768` | `RAG_VECTOR_DIM=768` |
 | `RAG_TOP_K` | `rag.top_k` | Maximum retrieved documents | `5` | `RAG_TOP_K=5` |
+| `RAG_INDEX_PATH` | `rag.index_path` | RAG index storage path | `./rag_index` | `RAG_INDEX_PATH=./rag_index` |
 | `RAG_EMBEDDING_MODEL` | `rag.embedding_model` | Ollama embedding model | `nomic-embed-text` | `RAG_EMBEDDING_MODEL=nomic-embed-text` |
+
+Environment variables override values loaded from `config.toml`. Boolean and numeric overrides must contain valid values to take effect. When authentication is enabled, a non-empty `AUTH_TOKEN` is required.
 ### RAG Embedding Setup
 
 RustGuard uses Ollama's embedding API for semantic RAG retrieval.
@@ -273,7 +267,7 @@ GET /health
 {
   "status": "ok",
   "upstream_url": "http://127.0.0.1:11434/v1/chat/completions",
-  "default_model": "llama3.2:3b",
+  "default_model": "llama3.2:1b",
   "version": "0.1.0"
 }
 ```
@@ -285,7 +279,7 @@ Content-Type: application/json
 Authorization: Bearer <AUTH_TOKEN>
 
 {
-  "model": "llama3.2:3b",
+  "model": "llama3.2:1b",
   "messages": [
     {"role": "user", "content": "Explain Rust's memory model in one paragraph."}
   ],
@@ -313,7 +307,7 @@ GET /metrics
 
 ## 🧪 Testing & Test Coverage
 
-RustGuard comes with a comprehensive test suite of **227 unit and integration tests**:
+RustGuard comes with a comprehensive test suite of **240 unit and integration tests**:
 
 ```bash
 # Run all unit and integration tests
@@ -331,13 +325,13 @@ cargo run --release --bin benchmark
 | Test Target | Suite File | Tests | Coverage |
 |---|---|:---:|---|
 | **Core Primitives** | `gateway-core/src/lib.rs` | 45 | Injection, Normalizer, PII, Luhn, Streaming, Metrics |
-| **Server Primitives** | `gateway-server/src/lib.rs` | 87 | Config, SSRF validation, RAG engine, Audit logging |
+| **Server Primitives** | `gateway-server/src/lib.rs` | 98 | Config, SSRF validation, RAG engine, Audit logging |
 | **Auth & Governance** | `tests/auth_governance.rs` | 7 | Bearer auth, default-deny, allowlist bypass |
 | **Metrics & Telemetry** | `tests/metrics_tests.rs` | 15 | Lock-free counters, audit format, X-Request-ID |
-| **Proxy Integration** | `tests/proxy_tests.rs` | 39 | `/chat`, `/v1/chat/completions`, blocked injections |
+| **Proxy Integration** | `tests/proxy_tests.rs` | 41 | `/chat`, `/v1/chat/completions`, blocked injections |
 | **Vector RAG Engine** | `tests/rag_integration.rs` | 27 | Index creation, batch ingestion, embedding validation |
 | **Streaming SSE** | `tests/streaming_tests.rs` | 7 | Mid-stream secret leak, cross-chunk splits |
-| **Total** | | **227** | **100% Passed (0 Failures)** |
+| **Total** | | **240** | **100% Passed (0 Failures)** |
 
 ---
 
