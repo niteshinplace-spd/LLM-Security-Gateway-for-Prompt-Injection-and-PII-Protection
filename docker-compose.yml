@@ -19,7 +19,7 @@ services:
       - ALLOWED_TOOLS=search_web
       - REQUIRE_AUTH=true
       - AUTH_TOKEN=${AUTH_TOKEN}
-      - GOVERNANCE_DEFAULT_DENY=false
+      - GOVERNANCE_DEFAULT_DENY=true
       - RAG_ENABLED=false
       - RUST_LOG=info
     healthcheck:

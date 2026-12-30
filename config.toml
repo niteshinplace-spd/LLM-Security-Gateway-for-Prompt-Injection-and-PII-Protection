@@ -18,8 +18,11 @@ block_secrets = false
 require_auth = true
 
 [governance]
-default_deny = false
-allowlist = ["http://127.0.0.1:11434"]
+default_deny = true
+allowlist = [
+    "http://127.0.0.1:11434",
+    "http://host.docker.internal:11434"
+]
 
 [rag]
 enabled = false
