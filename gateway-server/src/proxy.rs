@@ -1626,6 +1626,7 @@ async fn simple_chat_handler(
     Extension(request_id): Extension<String>,
     payload: Result<Json<SimpleChatRequest>, JsonRejection>,
 ) -> Result<Json<SimpleChatResponse>, GatewayError> {
+    state.metrics.inc_requests();
     let Json(payload) = match payload {
         Ok(payload) => payload,
         Err(rejection) => {
@@ -1658,6 +1659,7 @@ async fn simple_chat_handler(
         audit.scan_latency_us = report.latency_micros;
 
         if let gateway_core::Verdict::Block { reason, category } = report.verdict {
+            state.metrics.inc_injection_block();
             audit.injection_detected = true;
             warn!(
                 reason = %reason,

@@ -73,14 +73,14 @@ RUN chown -R rustguard:rustguard /app
 USER rustguard:rustguard
 
 # Default environment configuration
-ENV SERVER_HOST=0.0.0.0 \
-    SERVER_PORT=3000 \
+ENV GATEWAY_HOST=0.0.0.0 \
+    GATEWAY_PORT=8080 \
     RUST_LOG=info
 
-EXPOSE 3000
+EXPOSE 8080
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -f http://127.0.0.1:3000/health || exit 1
+    CMD curl -f http://127.0.0.1:8080/health || exit 1
 
 ENTRYPOINT ["/app/gateway-server"]
