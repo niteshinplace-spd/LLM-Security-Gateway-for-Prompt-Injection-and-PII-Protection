@@ -256,6 +256,17 @@ impl InjectionScanner {
                 current_run_start = m.start();
             }
 
+            // Skip short isolated candidates (usually ordinary words).
+            // Short fragments are still decoded when they continue a
+            // previously detected Base64 chunk.
+            if m.as_str().len() < 16 && !contiguous {
+                previous_normalized_tail.clear();
+                previous_raw_tail.clear();
+                previous_chunk_ends_with_whitespace = false;
+                previous_chunk_end = None;
+                continue;
+            }
+
             let decoded_bytes = STANDARD
                 .decode(m.as_str())
                 .or_else(|_| URL_SAFE.decode(m.as_str()))
